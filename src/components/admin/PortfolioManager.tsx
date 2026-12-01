@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, CloudDownload, Loader2, Pencil, Search, Star, Trash2, Upload, X } from 'lucide-react';
+import { Check, CheckSquare, CloudDownload, Loader2, Pencil, Search, Square, Star, Trash2, Upload, X } from 'lucide-react';
 import {
   createPortfolioItem,
   deletePortfolioItem,
@@ -84,6 +84,17 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
   const [editCategoryInput, setEditCategoryInput] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Bulk-select edit state
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [lastClickedId, setLastClickedId] = useState<string | null>(null);
+  const [bulkClient, setBulkClient] = useState('');
+  const [bulkLocation, setBulkLocation] = useState('');
+  const [bulkCategories, setBulkCategories] = useState<string[]>([]);
+  const [bulkCategoryInput, setBulkCategoryInput] = useState('');
+  const [bulkCategoryMode, setBulkCategoryMode] = useState<'add' | 'replace'>('add');
+  const [bulkPriority, setBulkPriority] = useState<number | null>(null);
+  const [savingBulk, setSavingBulk] = useState(false);
+
   const availableCategories = useMemo(
     () => mergeUniqueCategories(savedCategories, ...items.map((item) => item.category)),
     [savedCategories, items]
@@ -149,6 +160,33 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
     },
     [registerCategories]
   );
+
+  const toggleBulkCategory = useCallback((cat: string) => {
+    setBulkCategories((prev) => {
+      const exists = prev.some((c) => c.toLowerCase() === cat.toLowerCase());
+      if (exists) return prev.filter((c) => c.toLowerCase() !== cat.toLowerCase());
+      return mergeUniqueCategories(prev, [cat]);
+    });
+  }, []);
+
+  const addBulkCategories = useCallback(
+    (raw: string) => {
+      const added = registerCategories(raw);
+      if (added.length > 0) {
+        setBulkCategories((prev) => mergeUniqueCategories(prev, added));
+      }
+    },
+    [registerCategories]
+  );
+
+  // Keep selectedIds pruned if photos are deleted
+  useEffect(() => {
+    const validIds = new Set(items.map((i) => i.id));
+    setSelectedIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [items]);
 
   const processPortfolioFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -709,7 +747,7 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
         )}
       </div>
 
-      {/* Current Portfolio Grid with Inline Editor & Preference Weight Controls */}
+      {/* Current Portfolio Grid with Bulk-Select Edit Bar, Inline Editor & Preference Weight Controls */}
       <div className="space-y-4">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-end">
           <div>
@@ -718,12 +756,40 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
               {filteredOrderedItems.length !== orderedItems.length ? ` of ${orderedItems.length}` : ''})
             </h3>
             <p className="text-xs text-[#6E685F] dark:text-[#9A958C]">
-              Ordered by preference weight — 5★ photos appear first, click an active star to reset to Standard
+              Ordered by preference weight — click checkboxes (or Shift-click) to bulk-tag captions, locations, and categories
             </p>
           </div>
 
           {orderedItems.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const visibleIds = filteredOrderedItems.map((i) => i.id);
+                  const allVisibleSelected =
+                    visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
+                  if (allVisibleSelected) {
+                    setSelectedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+                  } else {
+                    setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#DCD5CA] bg-[#FAF8F5] px-3 text-xs font-medium text-[#181715] whitespace-nowrap transition-colors hover:bg-[#EFEAE2] dark:border-[#26262A] dark:bg-[#141416] dark:text-[#F5F3EE] dark:hover:bg-[#1E1E22]"
+              >
+                {filteredOrderedItems.length > 0 &&
+                filteredOrderedItems.every((i) => selectedIds.includes(i.id)) ? (
+                  <CheckSquare className="h-3.5 w-3.5" />
+                ) : (
+                  <Square className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {filteredOrderedItems.length > 0 &&
+                  filteredOrderedItems.every((i) => selectedIds.includes(i.id))
+                    ? 'Deselect Visible'
+                    : 'Select All Visible'}
+                </span>
+              </button>
+
               {availableCategories.length > 0 && (
                 <select
                   aria-label="Filter portfolio by category"
@@ -765,6 +831,216 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
           )}
         </div>
 
+        {/* Bulk-Select Edit Bar */}
+        {selectedIds.length > 0 && (
+          <div className="sticky top-18 z-30 border border-[#181715] bg-[#FAF8F5] p-5 shadow-lg dark:border-[#F5F3EE] dark:bg-[#141416]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6E0D6] pb-3.5 dark:border-[#26262A]">
+              <div className="flex items-center gap-2.5">
+                <span className="font-mono text-xs font-semibold tabular-nums text-[#181715] dark:text-[#F5F3EE]">
+                  {selectedIds.length} {selectedIds.length === 1 ? 'photo' : 'photos'} selected
+                </span>
+                <span aria-hidden="true" className="text-[#DCD5CA] dark:text-[#2C2C32]">
+                  ·
+                </span>
+                <span className="text-xs text-[#6E685F] dark:text-[#9A958C]">
+                  Leave any field blank to keep each photo&apos;s existing value
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={savingBulk}
+                onClick={() => {
+                  setSelectedIds([]);
+                  setLastClickedId(null);
+                  setBulkClient('');
+                  setBulkLocation('');
+                  setBulkCategories([]);
+                  setBulkCategoryInput('');
+                  setBulkPriority(null);
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-md border border-[#DCD5CA] px-2.5 text-xs text-[#6E685F] hover:text-[#181715] disabled:opacity-45 dark:border-[#2C2C32] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]"
+              >
+                <X className="h-3.5 w-3.5" />
+                <span>Clear Selection</span>
+              </button>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div>
+                <label className="block text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">
+                  Client / Caption
+                </label>
+                <input
+                  type="text"
+                  disabled={savingBulk}
+                  value={bulkClient}
+                  onChange={(e) => setBulkClient(e.target.value)}
+                  placeholder="Keep existing (or type to overwrite)"
+                  className="mt-1.5 h-9 w-full rounded-md border border-[#DCD5CA] bg-[#FAF8F5] px-3 text-xs text-[#181715] focus:border-[#181715] focus:outline-none dark:border-[#26262A] dark:bg-[#0B0B0C] dark:text-[#F5F3EE]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">Location</label>
+                <input
+                  type="text"
+                  disabled={savingBulk}
+                  value={bulkLocation}
+                  onChange={(e) => setBulkLocation(e.target.value)}
+                  placeholder="Keep existing (e.g. Rotterdam, Netherlands)"
+                  className="mt-1.5 h-9 w-full rounded-md border border-[#DCD5CA] bg-[#FAF8F5] px-3 text-xs text-[#181715] focus:border-[#181715] focus:outline-none dark:border-[#26262A] dark:bg-[#0B0B0C] dark:text-[#F5F3EE]"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">
+                  Preference Weight
+                </label>
+                <div className="mt-1.5 flex h-9 items-center justify-between rounded-md border border-[#DCD5CA] bg-[#FAF8F5] px-2.5 dark:border-[#26262A] dark:bg-[#0B0B0C]">
+                  <div className="flex items-center gap-0.5">
+                    {[1, 2, 3, 4, 5].map((star) => {
+                      const active = bulkPriority !== null && star <= bulkPriority;
+                      return (
+                        <button
+                          key={star}
+                          type="button"
+                          disabled={savingBulk}
+                          onClick={() => setBulkPriority(bulkPriority === star ? 0 : star)}
+                          aria-label={`Set bulk weight to ${star} stars`}
+                          className={`rounded p-0.5 ${
+                            active
+                              ? 'text-amber-500 dark:text-amber-400'
+                              : 'text-[#6E685F]/45 hover:text-amber-500/80 dark:text-[#9A958C]/45'
+                          }`}
+                        >
+                          <Star className={`h-3.5 w-3.5 ${active ? 'fill-current' : ''}`} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#6E685F] dark:text-[#9A958C]">
+                      {bulkPriority === null ? 'Keep' : getPriorityLabel(bulkPriority)}
+                    </span>
+                    {bulkPriority !== null && (
+                      <button
+                        type="button"
+                        onClick={() => setBulkPriority(null)}
+                        className="text-[10px] underline text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">Categories</span>
+                <div className="flex items-center gap-1 rounded-md bg-[#F3EFE9] p-0.5 text-[11px] dark:bg-[#1C1C20]">
+                  <button
+                    type="button"
+                    onClick={() => setBulkCategoryMode('add')}
+                    className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                      bulkCategoryMode === 'add'
+                        ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#2A2A30] dark:text-[#F5F3EE]'
+                        : 'text-[#6E685F] dark:text-[#9A958C]'
+                    }`}
+                  >
+                    Add to existing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkCategoryMode('replace')}
+                    className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                      bulkCategoryMode === 'replace'
+                        ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#2A2A30] dark:text-[#F5F3EE]'
+                        : 'text-[#6E685F] dark:text-[#9A958C]'
+                    }`}
+                  >
+                    Replace categories
+                  </button>
+                </div>
+              </div>
+              <CategoryMultiSelect
+                availableCategories={availableCategories}
+                selectedCategories={bulkCategories}
+                pendingInput={bulkCategoryInput}
+                onPendingInputChange={setBulkCategoryInput}
+                onToggleCategory={toggleBulkCategory}
+                onAddCategories={addBulkCategories}
+                compact
+              />
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-[#E6E0D6] pt-3.5 dark:border-[#26262A]">
+              <button
+                type="button"
+                disabled={savingBulk}
+                onClick={async () => {
+                  const trimmedClient = bulkClient.trim();
+                  const trimmedLocation = bulkLocation.trim();
+                  const extraCats = bulkCategoryInput.trim() ? registerCategories(bulkCategoryInput) : [];
+                  const targetCats = mergeUniqueCategories(bulkCategories, extraCats);
+
+                  if (!trimmedClient && !trimmedLocation && targetCats.length === 0 && bulkPriority === null) {
+                    showToast('Enter at least one field to update', 'error');
+                    return;
+                  }
+
+                  setSavingBulk(true);
+                  try {
+                    const selectedItems = items.filter((i) => selectedIds.includes(i.id));
+                    let updated = 0;
+                    for (const target of selectedItems) {
+                      const patch: Parameters<typeof updatePortfolioItem>[1] = {};
+                      if (trimmedClient) patch.clientName = trimmedClient;
+                      if (trimmedLocation) patch.location = trimmedLocation;
+                      if (targetCats.length > 0) {
+                        const nextCats =
+                          bulkCategoryMode === 'replace'
+                            ? targetCats
+                            : mergeUniqueCategories(parseCategories(target.category), targetCats);
+                        patch.category = formatCategories(nextCats);
+                      }
+                      if (bulkPriority !== null) {
+                        patch.priority = bulkPriority;
+                        patch.featured = bulkPriority >= 5;
+                      }
+                      await updatePortfolioItem(target.id, patch);
+                      updated++;
+                    }
+                    setBulkClient('');
+                    setBulkLocation('');
+                    setBulkCategories([]);
+                    setBulkCategoryInput('');
+                    setBulkPriority(null);
+                    setSelectedIds([]);
+                    setLastClickedId(null);
+                    showToast(`Updated ${updated} ${updated === 1 ? 'photo' : 'photos'}`, 'success');
+                    await onRefresh();
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : 'Bulk update failed', 'error');
+                  } finally {
+                    setSavingBulk(false);
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#181715] px-4 text-xs font-semibold text-[#FAF8F5] transition-colors hover:bg-[#312E2A] disabled:opacity-45 dark:bg-[#F5F3EE] dark:text-[#0B0B0C] dark:hover:bg-[#E2DFD7]"
+              >
+                {savingBulk ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                <span>
+                  {savingBulk
+                    ? 'Applying changes…'
+                    : `Apply to ${selectedIds.length} ${selectedIds.length === 1 ? 'Photo' : 'Photos'}`}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {filteredOrderedItems.length === 0 && orderedItems.length > 0 ? (
           <div className="border border-[#E6E0D6] py-12 text-center text-xs text-[#6E685F] dark:border-[#26262A] dark:text-[#9A958C]">
             No portfolio photographs match your current filter.{' '}
@@ -783,15 +1059,44 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
           {filteredOrderedItems.map((item) => {
             const isEditing = editingId === item.id;
+            const isSelected = selectedIds.includes(item.id);
             const currentPriority = pendingPriorities[item.id] ?? item.priority ?? 0;
             const isSavingPriority = Boolean(savingPriorityIds[item.id]);
+
+            const toggleSelect = (e: React.MouseEvent) => {
+              e.stopPropagation();
+              if (e.shiftKey && lastClickedId) {
+                const idxA = filteredOrderedItems.findIndex((x) => x.id === lastClickedId);
+                const idxB = filteredOrderedItems.findIndex((x) => x.id === item.id);
+                if (idxA !== -1 && idxB !== -1) {
+                  const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+                  const rangeIds = filteredOrderedItems.slice(start, end + 1).map((x) => x.id);
+                  setSelectedIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+                  setLastClickedId(item.id);
+                  return;
+                }
+              }
+              setSelectedIds((prev) =>
+                prev.includes(item.id) ? prev.filter((id) => id !== item.id) : [...prev, item.id]
+              );
+              setLastClickedId(item.id);
+            };
 
             return (
               <article
                 key={item.id}
-                className="flex flex-col border border-[#E6E0D6] bg-[#FAF8F5] dark:border-[#26262A] dark:bg-[#111113]"
+                className={`flex flex-col border bg-[#FAF8F5] transition-shadow dark:bg-[#111113] ${
+                  isSelected
+                    ? 'border-[#181715] ring-2 ring-[#181715]/25 dark:border-[#F5F3EE] dark:ring-[#F5F3EE]/25'
+                    : 'border-[#E6E0D6] dark:border-[#26262A]'
+                }`}
               >
-                <div className="relative aspect-[4/3] w-full overflow-hidden">
+                <div
+                  onClick={selectedIds.length > 0 ? toggleSelect : undefined}
+                  className={`relative aspect-[4/3] w-full overflow-hidden ${
+                    selectedIds.length > 0 ? 'cursor-pointer' : ''
+                  }`}
+                >
                   <EditorialImage
                     src={item.imageUrl}
                     alt={item.clientName || item.location || 'Portfolio photograph'}
@@ -803,6 +1108,20 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
                       <span>{currentPriority}</span>
                     </div>
                   )}
+                  <button
+                    type="button"
+                    onClick={toggleSelect}
+                    aria-label={isSelected ? 'Deselect photo for bulk edit' : 'Select photo for bulk edit'}
+                    aria-pressed={isSelected}
+                    title="Select for bulk edit (Shift-click for range)"
+                    className={`absolute top-2.5 right-2.5 inline-flex h-7 w-7 items-center justify-center rounded-md border transition-colors ${
+                      isSelected
+                        ? 'border-[#181715] bg-[#181715] text-[#FAF8F5] dark:border-[#F5F3EE] dark:bg-[#F5F3EE] dark:text-[#0B0B0C]'
+                        : 'border-white/50 bg-black/50 text-white hover:bg-black/75'
+                    }`}
+                  >
+                    {isSelected ? <Check className="h-3.5 w-3.5" /> : <Square className="h-3.5 w-3.5" />}
+                  </button>
                 </div>
                 <div className="flex flex-1 flex-col justify-between p-4">
                   {isEditing ? (
