@@ -21,5 +21,4 @@ bucket_name = "fotogallery"
 
 [vars]
 R2_BUCKET_NAME = "fotogallery"
-# Optional: set to your R2 Public Development URL (e.g. "https://pub-xxxxxxxx.r2.dev"), or leave blank to proxy previews through /api/media/*
-R2_PUBLIC_URL = ""
+R2_PUBLIC_URL = "https://pub-d4a23879cb994beb9fbb0b4ad0ebfcd2.r2.dev"
