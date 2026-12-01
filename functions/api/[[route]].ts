@@ -25,7 +25,7 @@ interface R2Bucket {
   get(key: string): Promise<{ body: ReadableStream | null; httpMetadata?: { contentType?: string } } | null>;
 }
 
-interface Env {
+export interface Env {
   DB: D1Database;
   MEDIA_BUCKET: R2Bucket;
   ADMIN_PASSWORD?: string;

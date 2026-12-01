@@ -1,18 +1,25 @@
 name = "max-with-a-camera"
+main = "worker.ts"
 compatibility_date = "2025-05-01"
-pages_build_output_dir = "dist"
+keep_vars = true
 
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+# Replace database_id with your D1 Database ID from Cloudflare Dashboard -> Storage & databases -> D1
 [[d1_databases]]
 binding = "DB"
 database_name = "max-with-a-camera-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "e631104a-4f13-445b-a132-defb72a572a3"
 
 [[r2_buckets]]
 binding = "MEDIA_BUCKET"
-bucket_name = "max-with-a-camera-media"
+bucket_name = "fotogallery"
 
 [vars]
-R2_BUCKET_NAME = "max-with-a-camera-media"
-# Set R2_PUBLIC_URL to your R2 bucket's public r2.dev URL (for watermarked previews only)
-# Example: R2_PUBLIC_URL = "https://pub-xxxxxxxxxxxxxxxx.r2.dev"
+R2_BUCKET_NAME = "fotogallery"
+# Optional: set to your R2 Public Development URL (e.g. "https://pub-xxxxxxxx.r2.dev"), or leave blank to proxy previews through /api/media/*
 R2_PUBLIC_URL = ""
