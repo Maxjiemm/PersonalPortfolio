@@ -23,6 +23,11 @@ interface D1Database {
 interface R2Bucket {
   delete(keys: string | string[]): Promise<void>;
   get(key: string): Promise<{ body: ReadableStream | null; httpMetadata?: { contentType?: string } } | null>;
+  list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
+    objects: Array<{ key: string; size: number; uploaded?: Date }>;
+    truncated: boolean;
+    cursor?: string;
+  }>;
 }
 
 export interface Env {
@@ -1506,6 +1511,63 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // Portfolio Management Routes
+    if (method === 'POST' && pathname === '/admin/portfolio/sync-r2') {
+      const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
+      const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
+
+      const discovered: Array<{ key: string; size: number }> = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const listed = await env.MEDIA_BUCKET.list({ cursor, limit: 500 });
+        for (const obj of listed.objects) {
+          if (!obj.key || !IMAGE_KEY_RE.test(obj.key)) continue;
+          // Exclude private client gallery proofs and originals
+          if (obj.key.startsWith('previews/') || obj.key.startsWith('originals/')) continue;
+          discovered.push({ key: obj.key, size: Number(obj.size || 0) });
+        }
+        if (!listed.truncated || !listed.cursor) break;
+        cursor = listed.cursor;
+      }
+
+      const { results: existingRows } = await env.DB.prepare('SELECT image_key FROM portfolio_items').all<{
+        image_key: string;
+      }>();
+      const existingKeys = new Set(existingRows.map((r) => String(r.image_key)));
+
+      const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM portfolio_items').first<{
+        max_order: number;
+      }>();
+      let nextOrder = Number(maxRow?.max_order ?? -1) + 1;
+
+      const statements: D1PreparedStatement[] = [];
+      let skipped = 0;
+      for (const obj of discovered) {
+        if (existingKeys.has(obj.key)) {
+          skipped++;
+          continue;
+        }
+        const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
+        const title = HEX_ID_RE.test(basename) ? '' : basename.replace(/[-_]+/g, ' ').trim().slice(0, 120);
+        const id = randomHex(10);
+        statements.push(
+          env.DB.prepare(
+            `INSERT INTO portfolio_items (id, title, client_name, category, location, year, image_key, width, height, size_bytes, sort_order, priority, featured, is_seeded, created_at)
+             VALUES (?, ?, '', '', '', '', ?, 1600, 1200, ?, ?, 0, 0, 0, datetime('now'))`
+          ).bind(id, title, obj.key, obj.size, nextOrder++)
+        );
+      }
+
+      if (statements.length > 0) {
+        await env.DB.batch(statements);
+      }
+
+      return json({
+        imported: statements.length,
+        skipped,
+        totalFound: discovered.length,
+      });
+    }
+
     if (method === 'POST' && pathname === '/admin/portfolio/presign-upload') {
       const itemId = randomHex(10);
       const imageKey = `portfolio/${itemId}.webp`;

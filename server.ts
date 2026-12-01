@@ -1901,7 +1901,53 @@ async function startServer() {
     res.json({ deliveryToken: token, deliveryScope: scope });
   });
 
-  // Portfolio Presign & CRUD
+  // Portfolio Presign, R2/Media Sync & CRUD
+  app.post('/api/admin/portfolio/sync-r2', requireAdmin, (_req, res) => {
+    const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
+    const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
+    const portfolioDir = path.join(MEDIA_ROOT, 'portfolio');
+    const discovered: Array<{ key: string; size: number }> = [];
+
+    if (fs.existsSync(portfolioDir)) {
+      for (const entry of fs.readdirSync(portfolioDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !IMAGE_KEY_RE.test(entry.name)) continue;
+        const fullPath = path.join(portfolioDir, entry.name);
+        const stat = fs.statSync(fullPath);
+        discovered.push({ key: `portfolio/${entry.name}`, size: stat.size });
+      }
+    }
+
+    const existingRows = db.prepare('SELECT image_key FROM portfolio_items').all() as Array<{ image_key: string }>;
+    const existingKeys = new Set(existingRows.map((r) => String(r.image_key)));
+    const maxRow = db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM portfolio_items').get() as {
+      max_order: number;
+    };
+    let nextOrder = Number(maxRow?.max_order ?? -1) + 1;
+
+    const insertStmt = db.prepare(
+      `INSERT INTO portfolio_items (id, title, client_name, category, location, year, image_key, width, height, size_bytes, sort_order, priority, featured, is_seeded, created_at)
+       VALUES (?, ?, '', '', '', '', ?, 1600, 1200, ?, ?, 0, 0, 0, datetime('now'))`
+    );
+
+    let imported = 0;
+    let skipped = 0;
+    const tx = db.transaction(() => {
+      for (const obj of discovered) {
+        if (existingKeys.has(obj.key)) {
+          skipped++;
+          continue;
+        }
+        const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
+        const title = HEX_ID_RE.test(basename) ? '' : basename.replace(/[-_]+/g, ' ').trim().slice(0, 120);
+        insertStmt.run(randomHex(10), title, obj.key, obj.size, nextOrder++);
+        imported++;
+      }
+    });
+    tx();
+
+    res.json({ imported, skipped, totalFound: discovered.length });
+  });
+
   app.post('/api/admin/portfolio/presign-upload', requireAdmin, (_req, res) => {
     const itemId = randomHex(10);
     const imageKey = `portfolio/${itemId}.webp`;

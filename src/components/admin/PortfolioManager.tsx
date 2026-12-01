@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Loader2, Pencil, Search, Star, Trash2, Upload, X } from 'lucide-react';
+import { Check, CloudDownload, Loader2, Pencil, Search, Star, Trash2, Upload, X } from 'lucide-react';
 import {
   createPortfolioItem,
   deletePortfolioItem,
   presignPortfolioUpload,
+  syncPortfolioFromR2,
   updatePortfolioItem,
   uploadBlobWithProgress,
 } from '../../lib/api';
@@ -69,6 +70,7 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
   const [windowDragActive, setWindowDragActive] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<PortfolioUploadQueueItem[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [syncingR2, setSyncingR2] = useState(false);
   const [pendingPriorities, setPendingPriorities] = useState<Record<string, number>>({});
   const [savingPriorityIds, setSavingPriorityIds] = useState<Record<string, boolean>>({});
   const [portfolioSearch, setPortfolioSearch] = useState('');
@@ -445,13 +447,47 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
 
       {/* Add New Curated Work Panel */}
       <div className="border border-[#E6E0D6] bg-[#FAF8F5] p-6 dark:border-[#26262A] dark:bg-[#111113]">
-        <h2 className="font-serif text-2xl font-normal text-[#181715] dark:text-[#F5F3EE]">
-          Add to Public Portfolio
-        </h2>
-        <p className="mt-1 text-xs text-[#6E685F] dark:text-[#9A958C]">
-          Optional details below are applied to the photos you drop or select. Only client name and location appear
-          underneath each photo on the portfolio; category powers the top filter bar.
-        </p>
+        <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
+          <div>
+            <h2 className="font-serif text-2xl font-normal text-[#181715] dark:text-[#F5F3EE]">
+              Add to Public Portfolio
+            </h2>
+            <p className="mt-1 text-xs text-[#6E685F] dark:text-[#9A958C]">
+              Optional details below are applied to the photos you drop or select. Only client name and location appear
+              underneath each photo on the portfolio; category powers the top filter bar.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={syncingR2 || uploading}
+            onClick={async () => {
+              setSyncingR2(true);
+              try {
+                const res = await syncPortfolioFromR2();
+                if (res.imported > 0) {
+                  showToast(
+                    `Imported ${res.imported} ${res.imported === 1 ? 'photo' : 'photos'} from R2 bucket`,
+                    'success'
+                  );
+                  await onRefresh();
+                } else if (res.totalFound > 0) {
+                  showToast(`All ${res.totalFound} R2 portfolio photos are already synced`, 'default');
+                } else {
+                  showToast('No portfolio images found in R2 bucket', 'default');
+                }
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Unable to import from R2', 'error');
+              } finally {
+                setSyncingR2(false);
+              }
+            }}
+            className="inline-flex h-9 shrink-0 items-center gap-2 self-start rounded-lg border border-[#DCD5CA] px-3.5 text-xs font-medium text-[#181715] whitespace-nowrap transition-colors hover:bg-[#EFEAE2] disabled:opacity-45 dark:border-[#2C2C32] dark:text-[#F5F3EE] dark:hover:bg-[#1E1E22]"
+          >
+            {syncingR2 ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CloudDownload className="h-3.5 w-3.5" />}
+            <span>{syncingR2 ? 'Importing from R2…' : 'Import from R2'}</span>
+          </button>
+        </div>
 
         <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div>

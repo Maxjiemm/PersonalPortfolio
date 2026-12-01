@@ -367,6 +367,12 @@ export async function presignPortfolioUpload(): Promise<PresignPortfolioUploadRe
   return requestJson<PresignPortfolioUploadResponse>('/api/admin/portfolio/presign-upload', { method: 'POST' });
 }
 
+export async function syncPortfolioFromR2(): Promise<{ imported: number; skipped: number; totalFound: number }> {
+  return requestJson<{ imported: number; skipped: number; totalFound: number }>('/api/admin/portfolio/sync-r2', {
+    method: 'POST',
+  });
+}
+
 export async function createPortfolioItem(payload: {
   itemId: string;
   clientName?: string;
