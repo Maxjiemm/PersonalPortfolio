@@ -1,0 +1,6 @@
+{
+  "name": "max_with_a_camera",
+  "description": "Editorial photography portfolio and two-stage client photo proofing and unwatermarked delivery platform engineered for Cloudflare's free tier.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

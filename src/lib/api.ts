@@ -1,0 +1,434 @@
+import type {
+  AdminAuthStatus,
+  AdminBookingsResponse,
+  AdminGalleryDetailResponse,
+  AdminOverviewResponse,
+  AnalyticsRangeDays,
+  BookingEmailStatus,
+  BookingStatus,
+  DeliveryGalleryResponse,
+  DeliveryScope,
+  GalleryViewsAnalyticsResponse,
+  HeroLayout,
+  PhotoComment,
+  PortfolioItem,
+  PresignPortfolioUploadResponse,
+  PresignUploadResponse,
+  ProofingGalleryResponse,
+  ReactionType,
+  WatermarkPreset,
+} from '../types';
+
+const SESSION_KEY = 'mwac_session_id';
+const CLIENT_NAME_KEY = 'mwac_client_name';
+
+export function getOrCreateSessionId(): string {
+  try {
+    let existing = localStorage.getItem(SESSION_KEY);
+    if (!existing) {
+      existing = `sess_${crypto.randomUUID()}`;
+      localStorage.setItem(SESSION_KEY, existing);
+    }
+    return existing;
+  } catch {
+    return 'sess_fallback';
+  }
+}
+
+export function getSavedClientName(): string {
+  try {
+    return localStorage.getItem(CLIENT_NAME_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveClientName(name: string): void {
+  try {
+    localStorage.setItem(CLIENT_NAME_KEY, name.trim());
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getGalleryPinToken(slug: string): string {
+  try {
+    return sessionStorage.getItem(`mwac_pin_${slug}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveGalleryPinToken(slug: string, token: string): void {
+  try {
+    sessionStorage.setItem(`mwac_pin_${slug}`, token);
+  } catch {
+    // ignore
+  }
+}
+
+// Held exclusively in JS memory (never localStorage or sessionStorage) so Studio Admin
+// stays authenticated inside cross-site preview iframes even when third-party cookies are blocked.
+let inMemoryAdminToken: string | null = null;
+
+async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const method = (options.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
+  if (inMemoryAdminToken && url.startsWith('/api/') && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${inMemoryAdminToken}`);
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    if (res.status === 401 && url.startsWith('/api/admin/') && !url.startsWith('/api/admin/auth/')) {
+      inMemoryAdminToken = null;
+    }
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export function uploadBlobWithProgress(
+  uploadUrl: string,
+  blob: Blob,
+  contentType: string,
+  onProgress?: (percent: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', uploadUrl, true);
+    xhr.setRequestHeader('Content-Type', contentType || 'application/octet-stream');
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`Upload failed (${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during upload'));
+    xhr.send(blob);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Public & Client Endpoints
+// ---------------------------------------------------------------------------
+
+export async function fetchPortfolio(): Promise<PortfolioItem[]> {
+  const res = await requestJson<{ items: PortfolioItem[] }>('/api/portfolio');
+  return res.items;
+}
+
+export interface ListedGalleryItem {
+  id: string;
+  slug: string;
+  title: string;
+  clientName: string;
+  shootDate: string;
+  heroLayout: HeroLayout;
+  hasPin: boolean;
+  photoCount: number;
+  coverUrl: string | null;
+}
+
+export async function fetchListedGalleries(): Promise<ListedGalleryItem[]> {
+  const res = await requestJson<{ galleries: ListedGalleryItem[] }>('/api/galleries/listed');
+  return res.galleries;
+}
+
+export async function fetchProofingGallery(slug: string): Promise<ProofingGalleryResponse> {
+  const sessionId = getOrCreateSessionId();
+  const pinToken = getGalleryPinToken(slug);
+  return requestJson<ProofingGalleryResponse>(`/api/galleries/${encodeURIComponent(slug)}`, {
+    headers: {
+      'X-Session-Id': sessionId,
+      ...(pinToken ? { 'X-Gallery-Pin-Token': pinToken } : {}),
+    },
+  });
+}
+
+export async function verifyGalleryPin(slug: string, pin: string): Promise<{ verified: boolean; pinToken?: string }> {
+  return requestJson(`/api/galleries/${encodeURIComponent(slug)}/verify-pin`, {
+    method: 'POST',
+    body: JSON.stringify({ pin }),
+  });
+}
+
+export async function setPhotoReaction(
+  photoId: string,
+  reaction: ReactionType
+): Promise<{ photoId: string; userReaction: ReactionType; likesCount: number; dislikesCount: number }> {
+  return requestJson(`/api/photos/${encodeURIComponent(photoId)}/reaction`, {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: getOrCreateSessionId(), reaction }),
+  });
+}
+
+export async function postPhotoComment(photoId: string, authorName: string, body: string): Promise<PhotoComment> {
+  const res = await requestJson<{ comment: PhotoComment }>(`/api/photos/${encodeURIComponent(photoId)}/comments`, {
+    method: 'POST',
+    body: JSON.stringify({ authorName, body }),
+  });
+  return res.comment;
+}
+
+export async function fetchDeliveryGallery(deliveryToken: string): Promise<DeliveryGalleryResponse> {
+  return requestJson<DeliveryGalleryResponse>(`/api/deliver/${encodeURIComponent(deliveryToken)}`, {
+    headers: {
+      'X-Session-Id': getOrCreateSessionId(),
+    },
+  });
+}
+
+export async function submitBookingInquiry(payload: {
+  firstName: string;
+  lastName?: string;
+  email: string;
+  phone?: string;
+  shootType?: string;
+  preferredDate?: string;
+  notes?: string;
+  website?: string;
+}): Promise<{ id: string; emailStatus: BookingEmailStatus }> {
+  return requestJson('/api/bookings', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Admin Endpoints
+// ---------------------------------------------------------------------------
+
+export async function fetchAdminAuthStatus(): Promise<AdminAuthStatus> {
+  return requestJson<AdminAuthStatus>('/api/admin/auth/status');
+}
+
+export async function setupAdminPassword(password: string): Promise<{ authenticated: boolean }> {
+  const res = await requestJson<{ authenticated: boolean; sessionToken?: string }>('/api/admin/auth/setup', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+  if (res.sessionToken) {
+    inMemoryAdminToken = res.sessionToken;
+  }
+  return { authenticated: res.authenticated };
+}
+
+export async function loginAdmin(password: string): Promise<{ authenticated: boolean }> {
+  const res = await requestJson<{ authenticated: boolean; sessionToken?: string }>('/api/admin/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+  if (res.sessionToken) {
+    inMemoryAdminToken = res.sessionToken;
+  }
+  return { authenticated: res.authenticated };
+}
+
+export async function logoutAdmin(): Promise<void> {
+  try {
+    await requestJson('/api/admin/auth/logout', { method: 'POST' });
+  } finally {
+    inMemoryAdminToken = null;
+  }
+}
+
+export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  return requestJson<AdminOverviewResponse>('/api/admin/overview');
+}
+
+export async function fetchGalleryViewsAnalytics(
+  galleryId: string = 'all',
+  days: AnalyticsRangeDays = 30
+): Promise<GalleryViewsAnalyticsResponse> {
+  const params = new URLSearchParams({
+    galleryId: galleryId || 'all',
+    days: String(days),
+  });
+  return requestJson<GalleryViewsAnalyticsResponse>(`/api/admin/analytics/views?${params.toString()}`);
+}
+
+export async function createGallery(payload: {
+  title: string;
+  clientName: string;
+  shootDate: string;
+  slug: string;
+  pin?: string;
+  allowProofDownload: boolean;
+  isListed: boolean;
+  heroLayout: HeroLayout;
+  watermarkPreset: WatermarkPreset;
+}): Promise<{ id: string; slug: string }> {
+  return requestJson('/api/admin/galleries', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchAdminGalleryDetail(id: string): Promise<AdminGalleryDetailResponse> {
+  return requestJson<AdminGalleryDetailResponse>(`/api/admin/galleries/${encodeURIComponent(id)}`);
+}
+
+export async function updateGallery(
+  id: string,
+  payload: Partial<{
+    title: string;
+    clientName: string;
+    shootDate: string;
+    slug: string;
+    pin: string;
+    clearPin: boolean;
+    allowProofDownload: boolean;
+    isListed: boolean;
+    heroLayout: HeroLayout;
+    heroPhotoIds: string[];
+    watermarkPreset: WatermarkPreset;
+  }>
+): Promise<void> {
+  await requestJson(`/api/admin/galleries/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteGallery(id: string): Promise<void> {
+  await requestJson(`/api/admin/galleries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function presignGalleryUpload(galleryId: string, originalFilename: string): Promise<PresignUploadResponse> {
+  return requestJson<PresignUploadResponse>(`/api/admin/galleries/${encodeURIComponent(galleryId)}/presign-upload`, {
+    method: 'POST',
+    body: JSON.stringify({ originalFilename }),
+  });
+}
+
+export async function registerGalleryPhoto(
+  galleryId: string,
+  payload: {
+    photoId: string;
+    originalFilename: string;
+    previewKey: string;
+    originalKey: string;
+    width: number;
+    height: number;
+    originalSizeBytes: number;
+    previewSizeBytes: number;
+  }
+): Promise<{ id: string }> {
+  return requestJson(`/api/admin/galleries/${encodeURIComponent(galleryId)}/photos`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function reorderGalleryPhotos(galleryId: string, photoIds: string[]): Promise<void> {
+  await requestJson(`/api/admin/galleries/${encodeURIComponent(galleryId)}/reorder`, {
+    method: 'PATCH',
+    body: JSON.stringify({ photoIds }),
+  });
+}
+
+export async function deletePhoto(photoId: string): Promise<void> {
+  await requestJson(`/api/admin/photos/${encodeURIComponent(photoId)}`, { method: 'DELETE' });
+}
+
+export async function updateDeliveryLink(
+  galleryId: string,
+  action: 'generate' | 'revoke' | 'scope',
+  scope: DeliveryScope
+): Promise<{ deliveryToken: string | null; deliveryScope: DeliveryScope }> {
+  return requestJson(`/api/admin/galleries/${encodeURIComponent(galleryId)}/delivery`, {
+    method: 'POST',
+    body: JSON.stringify({ action, scope }),
+  });
+}
+
+export async function presignPortfolioUpload(): Promise<PresignPortfolioUploadResponse> {
+  return requestJson<PresignPortfolioUploadResponse>('/api/admin/portfolio/presign-upload', { method: 'POST' });
+}
+
+export async function createPortfolioItem(payload: {
+  itemId: string;
+  clientName?: string;
+  location?: string;
+  title?: string;
+  category?: string;
+  year?: string;
+  imageKey: string;
+  width: number;
+  height: number;
+  sizeBytes: number;
+  priority?: number;
+  featured: boolean;
+}): Promise<{ id: string }> {
+  return requestJson('/api/admin/portfolio', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updatePortfolioItem(
+  id: string,
+  payload: Partial<{
+    clientName: string;
+    location: string;
+    title: string;
+    category: string;
+    year: string;
+    priority: number;
+    featured: boolean;
+  }>
+): Promise<void> {
+  await requestJson(`/api/admin/portfolio/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deletePortfolioItem(id: string): Promise<void> {
+  await requestJson(`/api/admin/portfolio/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export async function fetchAdminBookings(): Promise<AdminBookingsResponse> {
+  return requestJson<AdminBookingsResponse>('/api/admin/bookings');
+}
+
+export async function updateBookingStatus(id: string, status: BookingStatus): Promise<void> {
+  await requestJson(`/api/admin/bookings/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  });
+}
+
+export async function deleteBooking(id: string): Promise<void> {
+  await requestJson(`/api/admin/bookings/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}

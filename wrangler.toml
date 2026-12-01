@@ -1,0 +1,18 @@
+name = "max-with-a-camera"
+compatibility_date = "2025-05-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "max-with-a-camera-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "max-with-a-camera-media"
+
+[vars]
+R2_BUCKET_NAME = "max-with-a-camera-media"
+# Set R2_PUBLIC_URL to your R2 bucket's public r2.dev URL (for watermarked previews only)
+# Example: R2_PUBLIC_URL = "https://pub-xxxxxxxxxxxxxxxx.r2.dev"
+R2_PUBLIC_URL = ""
