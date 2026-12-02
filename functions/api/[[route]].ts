@@ -9,8 +9,10 @@
  */
 
 import {
+  ALLOWED_PUBLIC_SHARE_MEDIA_RE,
   buildNasPublicUrl,
   checkNasHealth,
+  createNasFolder,
   deleteFileFromNas,
   deleteNasFilesInBatches,
   fetchOriginalFromNas,
@@ -18,7 +20,9 @@ import {
   listNasFolder,
   normalizeNasRelativePath,
   probeNasAndTermuxTelemetry,
+  resolvePathWithinRoot,
   sanitizeNasFilename,
+  sanitizeNasFolderSegment,
   uploadFileToNas,
   validateNasUploadFolder,
 } from '../../lib/nasGateway';
@@ -63,6 +67,7 @@ const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
 const encoder = new TextEncoder();
 
 let storageColumnsEnsured = false;
+let nasSharesTableEnsured = false;
 
 async function ensurePhotoStorageColumns(db: D1Database): Promise<void> {
   if (storageColumnsEnsured) return;
@@ -81,6 +86,108 @@ async function ensurePhotoStorageColumns(db: D1Database): Promise<void> {
   } catch {
     // Allow requests to continue using original_size_bytes / preview_size_bytes if PRAGMA/ALTER is restricted
   }
+}
+
+async function ensureNasSharesTable(db: D1Database): Promise<void> {
+  if (nasSharesTableEnsured) return;
+  try {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS nas_shares (
+          id TEXT PRIMARY KEY,
+          token TEXT NOT NULL UNIQUE,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          root_path TEXT NOT NULL,
+          allow_uploads INTEGER NOT NULL DEFAULT 1,
+          max_file_mb INTEGER NOT NULL DEFAULT 50,
+          max_total_mb INTEGER NOT NULL DEFAULT 2048,
+          total_uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+          access_pin_hash TEXT,
+          expires_at TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`
+      )
+      .run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_nas_shares_token ON nas_shares(token)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_nas_shares_root ON nas_shares(root_path)').run();
+    nasSharesTableEnsured = true;
+  } catch {
+    // Table may already exist in D1
+  }
+}
+
+const DRIVE_IMAGE_RE = /\.(jpe?g|png|webp|avif|gif|heic|heif)$/i;
+const DRIVE_VIDEO_RE = /\.(mp4|mov|m4v|webm)$/i;
+const DRIVE_DOC_RE = /\.(pdf|txt|md|csv|json|zip|rar|7z|doc|docx|xls|xlsx)$/i;
+
+function classifyDriveKind(filename: string, isDirectory: boolean): 'folder' | 'image' | 'video' | 'document' | 'other' {
+  if (isDirectory) return 'folder';
+  if (DRIVE_IMAGE_RE.test(filename)) return 'image';
+  if (DRIVE_VIDEO_RE.test(filename)) return 'video';
+  if (DRIVE_DOC_RE.test(filename)) return 'document';
+  return 'other';
+}
+
+function guessMediaMime(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.avif')) return 'image/avif';
+  if (lower.endsWith('.heic')) return 'image/heic';
+  if (lower.endsWith('.heif')) return 'image/heif';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.mov')) return 'video/quicktime';
+  if (lower.endsWith('.m4v')) return 'video/x-m4v';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.zip')) return 'application/zip';
+  if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.csv')) return 'text/plain; charset=utf-8';
+  return 'application/octet-stream';
+}
+
+function isSafeShareUploadFile(file: Blob, filename: string): boolean {
+  if (!ALLOWED_PUBLIC_SHARE_MEDIA_RE.test(filename)) return false;
+  const mime = (file.type || '').toLowerCase().trim();
+  if (!mime || mime === 'application/octet-stream') return true;
+  if (mime === 'image/svg+xml' || mime.includes('html') || mime.includes('javascript') || mime.includes('script')) {
+    return false;
+  }
+  return mime.startsWith('image/') || mime.startsWith('video/');
+}
+
+function isShareExpired(expiresAt: unknown): boolean {
+  if (!expiresAt || typeof expiresAt !== 'string') return false;
+  const trimmed = expiresAt.trim();
+  if (!trimmed) return false;
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return false;
+  return Date.now() > parsed;
+}
+
+function formatShareRow(row: Record<string, unknown>) {
+  const maxTotalMb = Math.max(50, Number(row.max_total_mb || 2048));
+  const totalUploadedBytes = Math.max(0, Number(row.total_uploaded_bytes || 0));
+  const maxTotalBytes = maxTotalMb * 1024 * 1024;
+  return {
+    id: String(row.id),
+    token: String(row.token),
+    title: String(row.title),
+    description: String(row.description || ''),
+    rootPath: String(row.root_path),
+    allowUploads: Boolean(row.allow_uploads),
+    maxFileMb: Math.min(95, Math.max(1, Number(row.max_file_mb || 50))),
+    maxTotalMb,
+    totalUploadedBytes,
+    remainingBytes: Math.max(0, maxTotalBytes - totalUploadedBytes),
+    hasPin: Boolean(row.access_pin_hash),
+    expiresAt: row.expires_at ? String(row.expires_at) : null,
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
 }
 
 function escapeHtml(value: string): string {
@@ -1190,6 +1297,442 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // -----------------------------------------------------------------------
+    // Public Shared Event Portal (/api/share/:token/...)
+    // Strictly root-confined to share.root_path; zero delete/overwrite rights.
+    // -----------------------------------------------------------------------
+    const sharePinVerifyMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{8,96})\/verify-pin$/);
+    if (method === 'POST' && sharePinVerifyMatch) {
+      await ensureNasSharesTable(env.DB);
+      const token = sharePinVerifyMatch[1];
+      const body = (await request.json().catch(() => ({}))) as { pin?: string };
+      const pin = String(body.pin || '').trim();
+      const share = await env.DB.prepare('SELECT id, access_pin_hash, expires_at FROM nas_shares WHERE token = ?')
+        .bind(token)
+        .first<Record<string, unknown>>();
+      if (!share) return json({ error: 'Shared folder link not found or has been revoked' }, 404);
+      if (isShareExpired(share.expires_at)) return json({ error: 'This shared event link has expired', expired: true }, 410);
+      if (!share.access_pin_hash) return json({ verified: true });
+
+      const ok = await verifySecret(pin, String(share.access_pin_hash));
+      if (!ok) return json({ error: 'Incorrect event PIN' }, 401);
+      const pinToken = await signJwt({ role: 'share_pin', shareId: String(share.id) }, env, 60 * 60 * 24);
+      return json({ verified: true, pinToken });
+    }
+
+    const shareFileMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{8,96})\/file$/);
+    if (method === 'GET' && shareFileMatch) {
+      await ensureNasSharesTable(env.DB);
+      const token = shareFileMatch[1];
+      const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
+        .bind(token)
+        .first<Record<string, unknown>>();
+      if (!share) return json({ error: 'Shared folder link not found or has been revoked' }, 404);
+      if (isShareExpired(share.expires_at)) return json({ error: 'This shared event link has expired', expired: true }, 410);
+
+      if (share.access_pin_hash) {
+        let unlocked = await isAdminAuthenticated(request, env);
+        const pinTok = (request.headers.get('X-Share-Pin-Token') || url.searchParams.get('pinToken') || '').trim();
+        if (!unlocked && pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'share_pin' && decoded.shareId === String(share.id)) {
+            unlocked = true;
+          }
+        }
+        if (!unlocked) return json({ error: 'Event PIN required' }, 401);
+      }
+
+      const rawSubPath = (url.searchParams.get('path') || '').trim();
+      if (!rawSubPath) return json({ error: 'Missing file path' }, 400);
+      const fullPath = resolvePathWithinRoot(String(share.root_path), rawSubPath);
+      if (!fullPath || fullPath === String(share.root_path)) {
+        return json({ error: 'Invalid file path' }, 400);
+      }
+
+      if (!nasConfig.configured) {
+        return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+      }
+
+      const download = url.searchParams.get('download') === '1';
+      const safeName = sanitizeNasFilename(fullPath.split('/').pop() || 'file');
+
+      try {
+        const upstream = await fetchOriginalFromNas(nasConfig, fullPath, request.headers.get('Range'));
+        if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+          return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+        }
+        if (!upstream.ok && upstream.status !== 206) {
+          return json(
+            { error: upstream.status === 404 ? 'File not found on NAS' : 'Unable to stream file' },
+            upstream.status === 404 ? 404 : 502
+          );
+        }
+
+        const headers = new Headers();
+        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
+        const safeCt =
+          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
+            ? upstreamCt
+            : guessMediaMime(safeName);
+        headers.set('Content-Type', safeCt);
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        headers.set('Cache-Control', 'private, max-age=300');
+        const contentLength = upstream.headers.get('content-length');
+        if (contentLength) headers.set('Content-Length', contentLength);
+        const contentRange = upstream.headers.get('content-range');
+        if (contentRange) headers.set('Content-Range', contentRange);
+        const acceptRanges = upstream.headers.get('accept-ranges');
+        headers.set('Accept-Ranges', acceptRanges || 'bytes');
+
+        return new Response(upstream.body, {
+          status: upstream.status === 206 ? 206 : 200,
+          headers,
+        });
+      } catch {
+        return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+      }
+    }
+
+    const shareFoldersMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{8,96})\/folders$/);
+    if (method === 'POST' && shareFoldersMatch) {
+      await ensureNasSharesTable(env.DB);
+      const token = shareFoldersMatch[1];
+      const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
+        .bind(token)
+        .first<Record<string, unknown>>();
+      if (!share) return json({ error: 'Shared folder link not found or has been revoked' }, 404);
+      if (isShareExpired(share.expires_at)) return json({ error: 'This shared event link has expired', expired: true }, 410);
+      if (!share.allow_uploads) return json({ error: 'Uploads are currently disabled for this event' }, 403);
+
+      if (share.access_pin_hash) {
+        let unlocked = await isAdminAuthenticated(request, env);
+        const pinTok = (request.headers.get('X-Share-Pin-Token') || '').trim();
+        if (!unlocked && pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'share_pin' && decoded.shareId === String(share.id)) unlocked = true;
+        }
+        if (!unlocked) return json({ error: 'Event PIN required' }, 401);
+      }
+
+      if (!nasConfig.configured) {
+        return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+      }
+
+      const body = (await request.json().catch(() => ({}))) as { name?: string };
+      const safeName = sanitizeNasFolderSegment(String(body.name || ''));
+      if (!safeName || safeName.length < 2) {
+        return json({ error: 'Enter a folder name (at least 2 letters or numbers)' }, 400);
+      }
+
+      // Strictly 1 level deep inside share.root_path
+      const targetFolder = resolvePathWithinRoot(String(share.root_path), safeName);
+      if (!targetFolder) return json({ error: 'Invalid folder name' }, 400);
+
+      try {
+        await createNasFolder(nasConfig, targetFolder);
+        return json({ subPath: safeName, name: safeName }, 201);
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Unable to create upload folder' }, 502);
+      }
+    }
+
+    const shareUploadMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{8,96})\/upload$/);
+    if (method === 'POST' && shareUploadMatch) {
+      await ensureNasSharesTable(env.DB);
+      const token = shareUploadMatch[1];
+      const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
+        .bind(token)
+        .first<Record<string, unknown>>();
+      if (!share) return json({ error: 'Shared folder link not found or has been revoked' }, 404);
+      if (isShareExpired(share.expires_at)) return json({ error: 'This shared event link has expired', expired: true }, 410);
+      if (!share.allow_uploads) return json({ error: 'Uploads are currently disabled for this event' }, 403);
+
+      if (share.access_pin_hash) {
+        let unlocked = await isAdminAuthenticated(request, env);
+        const pinTok = (request.headers.get('X-Share-Pin-Token') || '').trim();
+        if (!unlocked && pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'share_pin' && decoded.shareId === String(share.id)) unlocked = true;
+        }
+        if (!unlocked) return json({ error: 'Event PIN required' }, 401);
+      }
+
+      if (!nasConfig.configured) {
+        return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+      }
+
+      const formData = await request.formData().catch(() => null);
+      if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
+
+      const file = formData.get('file');
+      const rawSubPath = String(formData.get('subPath') || '').trim();
+      const rawFilename = String(formData.get('filename') || '').trim();
+
+      if (!(file instanceof Blob) || file.size === 0) {
+        return json({ error: 'Missing or empty file' }, 400);
+      }
+
+      const safeSubPath = normalizeNasRelativePath(rawSubPath, true);
+      if (safeSubPath === null || (safeSubPath && safeSubPath.split('/').length > 2)) {
+        return json({ error: 'Invalid upload destination folder' }, 400);
+      }
+
+      const targetFolder = resolvePathWithinRoot(String(share.root_path), safeSubPath);
+      if (!targetFolder) return json({ error: 'Invalid upload destination folder' }, 400);
+
+      const fallbackName = file instanceof File && file.name ? file.name : 'upload.jpg';
+      const safeOrigName = sanitizeNasFilename(rawFilename || fallbackName);
+      if (!isSafeShareUploadFile(file, safeOrigName)) {
+        return json(
+          { error: 'Only photos (JPG, PNG, WebP, GIF, HEIC) and videos (MP4, MOV, M4V, WebM) can be uploaded.' },
+          400
+        );
+      }
+
+      const maxFileMb = Math.min(95, Math.max(1, Number(share.max_file_mb || 50)));
+      const maxFileBytes = maxFileMb * 1024 * 1024;
+      if (file.size > maxFileBytes) {
+        return json({ error: `File exceeds the ${maxFileMb} MB per-file upload limit.` }, 413);
+      }
+
+      const maxTotalMb = Math.max(50, Number(share.max_total_mb || 2048));
+      const maxTotalBytes = maxTotalMb * 1024 * 1024;
+      const currentUploadedBytes = Math.max(0, Number(share.total_uploaded_bytes || 0));
+      if (currentUploadedBytes + file.size > maxTotalBytes) {
+        return json({ error: 'This event folder has reached its shared upload storage quota.' }, 413);
+      }
+
+      // Collision-proof filename so guests can never overwrite existing photos
+      const uniqueFilename = sanitizeNasFilename(`${Date.now().toString(36)}-${randomHex(3)}-${safeOrigName}`);
+
+      try {
+        const uploaded = await uploadFileToNas(nasConfig, {
+          file,
+          folder: targetFolder,
+          filename: uniqueFilename,
+          allowAnyFolder: true,
+        });
+
+        await env.DB.prepare(
+          "UPDATE nas_shares SET total_uploaded_bytes = total_uploaded_bytes + ?, updated_at = datetime('now') WHERE id = ?"
+        )
+          .bind(file.size, String(share.id))
+          .run();
+
+        const nextTotal = currentUploadedBytes + file.size;
+        return json(
+          {
+            success: true,
+            filename: uploaded.filename,
+            subPath: safeSubPath ? `${safeSubPath}/${uploaded.filename}` : uploaded.filename,
+            sizeBytes: file.size,
+            totalUploadedBytes: nextTotal,
+            remainingBytes: Math.max(0, maxTotalBytes - nextTotal),
+          },
+          201
+        );
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Upload failed' }, 502);
+      }
+    }
+
+    const shareGetMatch = pathname.match(/^\/share\/([a-zA-Z0-9_-]{8,96})$/);
+    if (method === 'GET' && shareGetMatch) {
+      await ensureNasSharesTable(env.DB);
+      const token = shareGetMatch[1];
+      const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
+        .bind(token)
+        .first<Record<string, unknown>>();
+      if (!share) return json({ error: 'Shared folder link not found or has been revoked' }, 404);
+      if (isShareExpired(share.expires_at)) return json({ error: 'This shared event link has expired', expired: true }, 410);
+
+      const formatted = formatShareRow(share);
+      const pinTok = (request.headers.get('X-Share-Pin-Token') || '').trim();
+      let unlocked = !formatted.hasPin;
+      if (formatted.hasPin) {
+        if (await isAdminAuthenticated(request, env)) {
+          unlocked = true;
+        } else if (pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'share_pin' && decoded.shareId === formatted.id) {
+            unlocked = true;
+          }
+        }
+      }
+
+      if (!unlocked) {
+        return json({
+          requiresPin: true,
+          share: {
+            token: formatted.token,
+            title: formatted.title,
+            description: formatted.description,
+            allowUploads: formatted.allowUploads,
+            maxFileMb: formatted.maxFileMb,
+            maxTotalMb: formatted.maxTotalMb,
+            totalUploadedBytes: formatted.totalUploadedBytes,
+            remainingBytes: formatted.remainingBytes,
+            hasPin: true,
+            expiresAt: formatted.expiresAt,
+          },
+          currentPath: '',
+          entries: [],
+          subfolders: [],
+        });
+      }
+
+      const rawSubPath = (url.searchParams.get('path') || '').trim();
+      const safeSubPath = normalizeNasRelativePath(rawSubPath, true);
+      if (safeSubPath === null) return json({ error: 'Invalid folder path' }, 400);
+
+      const targetFolder = resolvePathWithinRoot(formatted.rootPath, safeSubPath);
+      if (!targetFolder) return json({ error: 'Invalid folder path' }, 400);
+
+      if (!nasConfig.configured) {
+        return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+      }
+
+      try {
+        const [rawEntries, rootEntries] = await Promise.all([
+          listNasFolder(nasConfig, targetFolder),
+          safeSubPath ? listNasFolder(nasConfig, formatted.rootPath) : Promise.resolve(null),
+        ]);
+
+        const pinQuery = pinTok ? `&pinToken=${encodeURIComponent(pinTok)}` : '';
+        const encodedToken = encodeURIComponent(token);
+
+        const toSubPath = (fullPath: string) =>
+          fullPath.startsWith(`${formatted.rootPath}/`) ? fullPath.slice(formatted.rootPath.length + 1) : fullPath;
+
+        const entries = rawEntries.map((item) => {
+          const subPath = toSubPath(item.path);
+          const kind = classifyDriveKind(item.name, item.isDirectory);
+          return {
+            name: item.name,
+            subPath,
+            size: item.size,
+            isDirectory: item.isDirectory,
+            modifiedAt: item.modifiedAt || null,
+            kind,
+            streamUrl: item.isDirectory
+              ? null
+              : `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}${pinQuery}`,
+            downloadUrl: item.isDirectory
+              ? null
+              : `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}&download=1${pinQuery}`,
+          };
+        });
+
+        const baseRootList = rootEntries ?? rawEntries;
+        const subfolders = baseRootList
+          .filter((item) => item.isDirectory)
+          .map((item) => ({
+            name: item.name,
+            subPath: toSubPath(item.path),
+          }));
+
+        return json({
+          requiresPin: false,
+          share: {
+            token: formatted.token,
+            title: formatted.title,
+            description: formatted.description,
+            allowUploads: formatted.allowUploads,
+            maxFileMb: formatted.maxFileMb,
+            maxTotalMb: formatted.maxTotalMb,
+            totalUploadedBytes: formatted.totalUploadedBytes,
+            remainingBytes: formatted.remainingBytes,
+            hasPin: formatted.hasPin,
+            expiresAt: formatted.expiresAt,
+          },
+          currentPath: safeSubPath,
+          entries,
+          subfolders,
+        });
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Unable to load shared folder' }, 502);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin NAS Drive File Streaming (GET /api/admin/nas/file)
+    // Accepts either standard Admin session OR a scoped 1h `admin_media` JWT (`?mt=`)
+    // so <img> / <video> previews work reliably even inside iframe previews.
+    // -----------------------------------------------------------------------
+    if (method === 'GET' && pathname === '/admin/nas/file') {
+      let authorized = await isAdminAuthenticated(request, env);
+      if (!authorized) {
+        const mt = (url.searchParams.get('mt') || '').trim();
+        if (mt) {
+          const decoded = await verifyJwt(mt, env);
+          if (decoded && decoded.role === 'admin_media') {
+            authorized = true;
+          }
+        }
+      }
+      if (!authorized) return json({ error: 'Unauthorized' }, 401);
+
+      const rawPath = (url.searchParams.get('path') || '').trim();
+      const normalized = normalizeNasRelativePath(rawPath, false);
+      if (!normalized) return json({ error: 'Invalid file path' }, 400);
+
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY is not configured on the server.', nasOffline: true }, 503);
+      }
+
+      const download = url.searchParams.get('download') === '1';
+      const safeName = sanitizeNasFilename(normalized.split('/').pop() || 'file');
+
+      try {
+        const upstream = await fetchOriginalFromNas(nasConfig, normalized, request.headers.get('Range'));
+        if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        if (!upstream.ok && upstream.status !== 206) {
+          return json(
+            { error: upstream.status === 404 ? 'File not found on NAS' : 'Unable to stream NAS file' },
+            upstream.status === 404 ? 404 : 502
+          );
+        }
+
+        const headers = new Headers();
+        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
+        const safeCt =
+          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
+            ? upstreamCt
+            : guessMediaMime(safeName);
+        headers.set('Content-Type', safeCt);
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        headers.set('Cache-Control', 'private, max-age=120');
+        const contentLength = upstream.headers.get('content-length');
+        if (contentLength) headers.set('Content-Length', contentLength);
+        const contentRange = upstream.headers.get('content-range');
+        if (contentRange) headers.set('Content-Range', contentRange);
+        headers.set('Accept-Ranges', upstream.headers.get('accept-ranges') || 'bytes');
+
+        return new Response(upstream.body, {
+          status: upstream.status === 206 ? 206 : 200,
+          headers,
+        });
+      } catch {
+        return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+      }
+    }
+
+    // -----------------------------------------------------------------------
     // Protected Admin Routes Guard
     // -----------------------------------------------------------------------
     if (pathname.startsWith('/admin/')) {
@@ -1953,6 +2496,292 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const existing = await env.DB.prepare('SELECT id FROM bookings WHERE id = ?').bind(id).first();
       if (!existing) return json({ error: 'Booking not found' }, 404);
       await env.DB.prepare('DELETE FROM bookings WHERE id = ?').bind(id).run();
+      return json({ ok: true });
+    }
+
+    // -----------------------------------------------------------------------
+    // Admin NAS Personal Cloud Drive & Shared Event Links Routes
+    // -----------------------------------------------------------------------
+    if (method === 'GET' && pathname === '/admin/nas/files') {
+      await ensureNasSharesTable(env.DB);
+      const rawPath = (url.searchParams.get('path') || '').trim();
+      const normalized = normalizeNasRelativePath(rawPath, true);
+      if (normalized === null) return json({ error: 'Invalid NAS folder path' }, 400);
+
+      if (!nasConfig.configured) {
+        return json(
+          { error: 'NAS_API_KEY secret is not configured in Cloudflare Workers environment variables.', nasOffline: true },
+          503
+        );
+      }
+
+      try {
+        const [rawEntries, { results: shareRows }, mediaToken] = await Promise.all([
+          listNasFolder(nasConfig, normalized),
+          env.DB.prepare('SELECT * FROM nas_shares ORDER BY created_at DESC').all<Record<string, unknown>>(),
+          signJwt({ role: 'admin_media' }, env, 60 * 60),
+        ]);
+
+        const shares = shareRows.map(formatShareRow);
+        const shareByRoot = new Map(shares.map((s) => [s.rootPath, s]));
+
+        const entries = rawEntries.map((item) => {
+          const kind = classifyDriveKind(item.name, item.isDirectory);
+          return {
+            name: item.name,
+            path: item.path,
+            size: item.size,
+            isDirectory: item.isDirectory,
+            modifiedAt: item.modifiedAt || null,
+            kind,
+            streamUrl: item.isDirectory
+              ? null
+              : `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&mt=${encodeURIComponent(mediaToken)}`,
+            downloadUrl: item.isDirectory
+              ? null
+              : `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&download=1&mt=${encodeURIComponent(mediaToken)}`,
+            share: item.isDirectory ? shareByRoot.get(item.path) || null : null,
+          };
+        });
+
+        return json({
+          currentPath: normalized,
+          entries,
+          shares,
+          currentFolderShare: normalized ? shareByRoot.get(normalized) || null : null,
+          storageMode: 'nas',
+        });
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Unable to list NAS folder' }, 502);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/folders') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      const body = (await request.json().catch(() => ({}))) as { parentPath?: string; name?: string };
+      const parent = normalizeNasRelativePath(String(body.parentPath || ''), true);
+      if (parent === null) return json({ error: 'Invalid parent folder path' }, 400);
+      const safeName = sanitizeNasFolderSegment(String(body.name || ''));
+      if (!safeName) return json({ error: 'Enter a valid folder name (letters, numbers, hyphens)' }, 400);
+
+      const fullPath = parent ? `${parent}/${safeName}` : safeName;
+      if (!normalizeNasRelativePath(fullPath, false)) {
+        return json({ error: 'Folder path is too deep or invalid' }, 400);
+      }
+
+      try {
+        await createNasFolder(nasConfig, fullPath);
+        return json({ path: fullPath, name: safeName }, 201);
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Unable to create NAS folder' }, 502);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/upload') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      const formData = await request.formData().catch(() => null);
+      if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
+
+      const file = formData.get('file');
+      const rawFolder = String(formData.get('folder') || '').trim();
+      const rawFilename = String(formData.get('filename') || '').trim();
+
+      if (!(file instanceof Blob) || file.size === 0) {
+        return json({ error: 'Missing or empty file' }, 400);
+      }
+
+      const safeFolder = normalizeNasRelativePath(rawFolder, true);
+      if (safeFolder === null) return json({ error: 'Invalid NAS destination folder' }, 400);
+
+      const fallbackName = file instanceof File && file.name ? file.name : 'file.bin';
+      const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+
+      try {
+        const uploaded = await uploadFileToNas(nasConfig, {
+          file,
+          folder: safeFolder,
+          filename: safeFilename,
+          allowAnyFolder: true,
+        });
+        return json(
+          {
+            success: true,
+            filename: uploaded.filename,
+            path: uploaded.relativePath,
+            sizeBytes: uploaded.sizeBytes,
+            storage: 'nas',
+          },
+          201
+        );
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'NAS upload failed' }, 502);
+      }
+    }
+
+    if (method === 'DELETE' && pathname === '/admin/nas/files') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      const body = (await request.json().catch(() => ({}))) as { path?: string; isDirectory?: boolean };
+      const targetPath = normalizeNasRelativePath(String(body.path || ''), false);
+      if (!targetPath) return json({ error: 'Invalid NAS path' }, 400);
+
+      if (body.isDirectory) {
+        const filesToDelete: string[] = [];
+        try {
+          const children = await listNasFolder(nasConfig, targetPath);
+          for (const c of children) {
+            if (c.isDirectory) {
+              const grandChildren = await listNasFolder(nasConfig, c.path).catch(() => []);
+              for (const g of grandChildren) {
+                if (!g.isDirectory) filesToDelete.push(g.path);
+              }
+              filesToDelete.push(`${c.path}/.nas_folder`);
+            } else {
+              filesToDelete.push(c.path);
+            }
+          }
+        } catch {
+          // best-effort listing before cleanup
+        }
+        filesToDelete.push(`${targetPath}/.nas_folder`);
+        if (filesToDelete.length > 0) {
+          await deleteNasFilesInBatches(nasConfig, filesToDelete, 3);
+        }
+        await deleteFileFromNas(nasConfig, targetPath);
+        return json({ ok: true, deletedFiles: filesToDelete.length });
+      }
+
+      const ok = await deleteFileFromNas(nasConfig, targetPath);
+      return json({ ok });
+    }
+
+    if (method === 'GET' && pathname === '/admin/nas/shares') {
+      await ensureNasSharesTable(env.DB);
+      const { results } = await env.DB.prepare('SELECT * FROM nas_shares ORDER BY created_at DESC').all<
+        Record<string, unknown>
+      >();
+      return json({ shares: results.map(formatShareRow) });
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/shares') {
+      await ensureNasSharesTable(env.DB);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const rootPath = normalizeNasRelativePath(String(body.rootPath || ''), false);
+      if (!rootPath) return json({ error: 'Choose a valid NAS folder path to share (e.g. drive/summer-bbq)' }, 400);
+
+      const title = String(body.title || rootPath.split('/').pop() || 'Shared Event')
+        .trim()
+        .slice(0, 120);
+      const description = String(body.description || '').trim().slice(0, 600);
+      const allowUploads = body.allowUploads !== false ? 1 : 0;
+      const maxFileMb = Math.min(95, Math.max(5, Math.round(Number(body.maxFileMb || 50))));
+      const maxTotalMb = Math.min(20_480, Math.max(50, Math.round(Number(body.maxTotalMb || 2048))));
+      const rawPin = String(body.pin || '').trim().slice(0, 32);
+      const pinHash = rawPin ? await hashSecret(rawPin) : null;
+      const rawExpires = String(body.expiresAt || '').trim();
+      const expiresAt = rawExpires && Number.isFinite(Date.parse(rawExpires)) ? new Date(rawExpires).toISOString() : null;
+
+      if (nasConfig.configured && body.createFolder !== false) {
+        await createNasFolder(nasConfig, rootPath).catch(() => {});
+      }
+
+      const id = randomHex(10);
+      const token = randomHex(16);
+      await env.DB.prepare(
+        `INSERT INTO nas_shares (id, token, title, description, root_path, allow_uploads, max_file_mb, max_total_mb, total_uploaded_bytes, access_pin_hash, expires_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, datetime('now'), datetime('now'))`
+      )
+        .bind(id, token, title, description, rootPath, allowUploads, maxFileMb, maxTotalMb, pinHash, expiresAt)
+        .run();
+
+      const created = await env.DB.prepare('SELECT * FROM nas_shares WHERE id = ?').bind(id).first<Record<string, unknown>>();
+      return json({ share: created ? formatShareRow(created) : null }, 201);
+    }
+
+    const nasShareMatch = pathname.match(/^\/admin\/nas\/shares\/([a-zA-Z0-9_-]+)$/);
+    if (method === 'PATCH' && nasShareMatch) {
+      await ensureNasSharesTable(env.DB);
+      const id = nasShareMatch[1];
+      const current = await env.DB.prepare('SELECT * FROM nas_shares WHERE id = ?').bind(id).first<Record<string, unknown>>();
+      if (!current) return json({ error: 'Shared link not found' }, 404);
+
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const nextTitle = body.title !== undefined ? String(body.title).trim().slice(0, 120) || String(current.title) : String(current.title);
+      const nextDescription =
+        body.description !== undefined ? String(body.description).trim().slice(0, 600) : String(current.description || '');
+      const nextAllowUploads =
+        body.allowUploads !== undefined ? (body.allowUploads ? 1 : 0) : Number(current.allow_uploads || 0);
+      const nextMaxFileMb =
+        body.maxFileMb !== undefined
+          ? Math.min(95, Math.max(5, Math.round(Number(body.maxFileMb) || 50)))
+          : Number(current.max_file_mb || 50);
+      const nextMaxTotalMb =
+        body.maxTotalMb !== undefined
+          ? Math.min(20_480, Math.max(50, Math.round(Number(body.maxTotalMb) || 2048)))
+          : Number(current.max_total_mb || 2048);
+      const nextToken = body.regenerateToken ? randomHex(16) : String(current.token);
+      const nextTotalBytes = body.resetQuota ? 0 : Number(current.total_uploaded_bytes || 0);
+
+      let nextPinHash: string | null = current.access_pin_hash ? String(current.access_pin_hash) : null;
+      if (body.clearPin === true) {
+        nextPinHash = null;
+      } else if (typeof body.pin === 'string' && body.pin.trim().length > 0) {
+        nextPinHash = await hashSecret(body.pin.trim().slice(0, 32));
+      }
+
+      let nextExpiresAt: string | null = current.expires_at ? String(current.expires_at) : null;
+      if (body.expiresAt !== undefined) {
+        const rawExp = String(body.expiresAt || '').trim();
+        nextExpiresAt = rawExp && Number.isFinite(Date.parse(rawExp)) ? new Date(rawExp).toISOString() : null;
+      }
+
+      await env.DB.prepare(
+        `UPDATE nas_shares
+         SET token = ?, title = ?, description = ?, allow_uploads = ?, max_file_mb = ?, max_total_mb = ?,
+             total_uploaded_bytes = ?, access_pin_hash = ?, expires_at = ?, updated_at = datetime('now')
+         WHERE id = ?`
+      )
+        .bind(
+          nextToken,
+          nextTitle,
+          nextDescription,
+          nextAllowUploads,
+          nextMaxFileMb,
+          nextMaxTotalMb,
+          nextTotalBytes,
+          nextPinHash,
+          nextExpiresAt,
+          id
+        )
+        .run();
+
+      const updated = await env.DB.prepare('SELECT * FROM nas_shares WHERE id = ?').bind(id).first<Record<string, unknown>>();
+      return json({ share: updated ? formatShareRow(updated) : null });
+    }
+
+    if (method === 'DELETE' && nasShareMatch) {
+      await ensureNasSharesTable(env.DB);
+      const id = nasShareMatch[1];
+      const existing = await env.DB.prepare('SELECT id FROM nas_shares WHERE id = ?').bind(id).first();
+      if (!existing) return json({ error: 'Shared link not found' }, 404);
+      await env.DB.prepare('DELETE FROM nas_shares WHERE id = ?').bind(id).run();
       return json({ ok: true });
     }
 

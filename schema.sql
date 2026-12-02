@@ -107,6 +107,22 @@ CREATE TABLE IF NOT EXISTS bookings (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS nas_shares (
+  id TEXT PRIMARY KEY,
+  token TEXT NOT NULL UNIQUE,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  root_path TEXT NOT NULL,
+  allow_uploads INTEGER NOT NULL DEFAULT 1,
+  max_file_mb INTEGER NOT NULL DEFAULT 50,
+  max_total_mb INTEGER NOT NULL DEFAULT 2048,
+  total_uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+  access_pin_hash TEXT,
+  expires_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_galleries_slug ON galleries(slug);
 CREATE INDEX IF NOT EXISTS idx_galleries_delivery_token ON galleries(delivery_token);
 CREATE INDEX IF NOT EXISTS idx_photos_gallery_sort ON photos(gallery_id, sort_order);
@@ -115,3 +131,5 @@ CREATE INDEX IF NOT EXISTS idx_comments_photo ON photo_comments(photo_id, create
 CREATE INDEX IF NOT EXISTS idx_portfolio_sort ON portfolio_items(priority DESC, sort_order ASC);
 CREATE INDEX IF NOT EXISTS idx_gallery_views_gallery_date ON gallery_views(gallery_id, viewed_at);
 CREATE INDEX IF NOT EXISTS idx_bookings_status_created ON bookings(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_nas_shares_token ON nas_shares(token);
+CREATE INDEX IF NOT EXISTS idx_nas_shares_root ON nas_shares(root_path);

@@ -9,6 +9,7 @@ import { BookingsPage } from './pages/BookingsPage';
 import { ProofingGalleryPage } from './pages/ProofingGalleryPage';
 import { DeliveryGalleryPage } from './pages/DeliveryGalleryPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { SharedEventPage } from './pages/SharedEventPage';
 
 export default function App() {
   return (
@@ -24,6 +25,7 @@ export default function App() {
                 <Route path="/bookings" element={<BookingsPage />} />
                 <Route path="/g/:slug" element={<ProofingGalleryPage />} />
                 <Route path="/deliver/:deliveryToken" element={<DeliveryGalleryPage />} />
+                <Route path="/share/:token" element={<SharedEventPage />} />
                 <Route path="/admin" element={<AdminDashboardPage />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>

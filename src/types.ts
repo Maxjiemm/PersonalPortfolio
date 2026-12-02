@@ -301,3 +301,75 @@ export interface AdminBookingsResponse {
   emailConfigured: boolean;
   notifyEmail: string;
 }
+
+export type NasDriveEntryKind = 'folder' | 'image' | 'video' | 'document' | 'other';
+
+export interface NasShareRecord {
+  id: string;
+  token: string;
+  title: string;
+  description: string;
+  rootPath: string;
+  allowUploads: boolean;
+  maxFileMb: number;
+  maxTotalMb: number;
+  totalUploadedBytes: number;
+  remainingBytes: number;
+  hasPin: boolean;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NasDriveEntry {
+  name: string;
+  path: string;
+  size: number;
+  isDirectory: boolean;
+  modifiedAt: string | null;
+  kind: NasDriveEntryKind;
+  streamUrl: string | null;
+  downloadUrl: string | null;
+  share: NasShareRecord | null;
+}
+
+export interface NasDriveListResponse {
+  currentPath: string;
+  entries: NasDriveEntry[];
+  shares: NasShareRecord[];
+  currentFolderShare: NasShareRecord | null;
+  storageMode: 'nas' | 'local';
+}
+
+export interface PublicShareInfo {
+  token: string;
+  title: string;
+  description: string;
+  allowUploads: boolean;
+  maxFileMb: number;
+  maxTotalMb: number;
+  totalUploadedBytes: number;
+  remainingBytes: number;
+  hasPin: boolean;
+  expiresAt: string | null;
+}
+
+export interface PublicShareEntry {
+  name: string;
+  subPath: string;
+  size: number;
+  isDirectory: boolean;
+  modifiedAt: string | null;
+  kind: NasDriveEntryKind;
+  streamUrl: string | null;
+  downloadUrl: string | null;
+}
+
+export interface PublicShareListResponse {
+  requiresPin: boolean;
+  share: PublicShareInfo;
+  currentPath: string;
+  entries: PublicShareEntry[];
+  subfolders: Array<{ name: string; subPath: string }>;
+}
+

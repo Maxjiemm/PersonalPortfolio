@@ -90,6 +90,29 @@ export interface TermuxSystemMetrics {
 
 const SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
+const FOLDER_MARKER_FILE = '.nas_folder';
+
+export const ALLOWED_PUBLIC_SHARE_MEDIA_RE =
+  /\.(jpe?g|png|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i;
+
+export function isFolderMarkerFile(name: string): boolean {
+  const base = name.split('/').pop() || name;
+  return base === FOLDER_MARKER_FILE || base === '.keep' || base === '.DS_Store';
+}
+
+/**
+ * Sanitizes a user-chosen folder name (e.g. "Sarah's Camera Roll" -> "sarahs-camera-roll").
+ */
+export function sanitizeNasFolderSegment(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/['’]+/g, '')
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^[-._]+|[-._]+$/g, '')
+    .slice(0, 64);
+  return cleaned;
+}
 
 /**
  * Validates and normalizes NAS gateway configuration from Worker env or process.env.
@@ -128,7 +151,7 @@ export function sanitizeNasFilename(raw: string): string {
 }
 
 /**
- * Strictly allowlists upload destination folders:
+ * Strictly allowlists upload destination folders for studio galleries/portfolio:
  * - `portfolio`
  * - `<slug>/previews`
  * - `<slug>/originals`
@@ -150,21 +173,37 @@ export function validateNasUploadFolder(rawFolder: string): string | null {
 }
 
 /**
- * Validates a relative NAS file path (rejecting traversal, leading slashes, or unsafe segments).
+ * Validates a relative NAS file/folder path (supports up to 8 nested segments for Cloud Drive).
+ * Rejects path traversal, leading/trailing slashes, backslashes, and unsafe characters.
  */
-export function normalizeNasRelativePath(rawPath: string): string | null {
+export function normalizeNasRelativePath(rawPath: string, allowEmpty = false): string | null {
   const cleaned = rawPath.trim().replace(/^\/+|\/+$/g, '');
-  if (!cleaned || cleaned.includes('..') || cleaned.includes('\\') || /[\0\r\n]/.test(cleaned)) {
+  if (!cleaned) return allowEmpty ? '' : null;
+  if (cleaned.includes('..') || cleaned.includes('\\') || /[\0\r\n]/.test(cleaned)) {
     return null;
   }
   const segments = cleaned.split('/').filter(Boolean);
-  if (segments.length === 0 || segments.length > 4) return null;
+  if (segments.length === 0 || segments.length > 8) return null;
   for (const seg of segments) {
     if (seg === '.' || seg === '..' || !SAFE_SEGMENT_RE.test(seg)) {
       return null;
     }
   }
   return segments.join('/');
+}
+
+/**
+ * Strictly resolves a subpath inside a shared folder root (preventing any escape).
+ */
+export function resolvePathWithinRoot(rootPath: string, subPath: string): string | null {
+  const safeRoot = normalizeNasRelativePath(rootPath, false);
+  if (!safeRoot) return null;
+  const safeSub = normalizeNasRelativePath(subPath || '', true);
+  if (safeSub === null) return null;
+  if (!safeSub) return safeRoot;
+  const combined = `${safeRoot}/${safeSub}`;
+  if (!combined.startsWith(`${safeRoot}/`)) return null;
+  return combined;
 }
 
 /**
@@ -486,7 +525,7 @@ export async function probeNasAndTermuxTelemetry(config: NasConfig): Promise<{
 }
 
 /**
- * Uploads a single binary file to the Buffalo NAS Gateway (`POST /api/upload`).
+ * Uploads a single binary file to any validated folder on the Buffalo NAS Gateway (`POST /api/upload`).
  */
 export async function uploadFileToNas(
   config: NasConfig,
@@ -494,20 +533,24 @@ export async function uploadFileToNas(
     file: Blob;
     folder: string;
     filename: string;
+    allowAnyFolder?: boolean;
   }
 ): Promise<NasUploadResult> {
   if (!config.configured) {
     throw new Error('NAS_API_KEY is not configured on the server.');
   }
 
-  const safeFolder = validateNasUploadFolder(params.folder);
-  if (!safeFolder) {
+  const safeFolder = params.allowAnyFolder
+    ? normalizeNasRelativePath(params.folder, true)
+    : validateNasUploadFolder(params.folder);
+  if (safeFolder === null) {
     throw new Error('Invalid NAS upload folder.');
   }
-  const safeFilename = sanitizeNasFilename(params.filename);
+  const safeFilename =
+    params.filename === FOLDER_MARKER_FILE ? FOLDER_MARKER_FILE : sanitizeNasFilename(params.filename);
 
   const form = new FormData();
-  form.append('folder', safeFolder);
+  if (safeFolder) form.append('folder', safeFolder);
   form.append('filename', safeFilename);
   form.append('file', params.file, safeFilename);
 
@@ -520,11 +563,14 @@ export async function uploadFileToNas(
       },
       body: form,
     },
-    60_000
+    90_000
   );
 
   if (res.status === 502 || res.status === 503 || res.status === 504) {
-    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & { status?: number; nasOffline?: boolean };
+    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
+      status?: number;
+      nasOffline?: boolean;
+    };
     err.status = res.status;
     err.nasOffline = true;
     throw err;
@@ -542,10 +588,13 @@ export async function uploadFileToNas(
     throw new Error(data.error || data.message || `NAS upload failed (HTTP ${res.status})`);
   }
 
-  const returnedFilename = sanitizeNasFilename(data.filename || safeFilename);
-  const relativePath = `${safeFolder}/${returnedFilename}`;
+  const returnedFilename =
+    data.filename === FOLDER_MARKER_FILE
+      ? FOLDER_MARKER_FILE
+      : sanitizeNasFilename(data.filename || safeFilename);
+  const relativePath = safeFolder ? `${safeFolder}/${returnedFilename}` : returnedFilename;
   const publicUrl =
-    safeFolder.endsWith('/originals')
+    relativePath.split('/').includes('originals')
       ? ''
       : data.publicUrl && typeof data.publicUrl === 'string'
         ? data.publicUrl
@@ -561,46 +610,76 @@ export async function uploadFileToNas(
 }
 
 /**
- * Streams an authenticated unwatermarked original from the Buffalo NAS Gateway
- * (`GET ${NAS_GATEWAY_URL}/api/download/<slug>/originals/<filename>`).
+ * Creates a folder on the Buffalo NAS by uploading a tiny hidden marker file inside it
+ * (compatible with the existing live NAS Gateway `/api/upload` endpoint without requiring server edits).
  */
-export async function fetchOriginalFromNas(config: NasConfig, relativePath: string): Promise<Response> {
+export async function createNasFolder(config: NasConfig, folderPath: string): Promise<string> {
+  const safeFolder = normalizeNasRelativePath(folderPath, false);
+  if (!safeFolder) {
+    throw new Error('Invalid folder path.');
+  }
+  const markerBlob = new Blob([`folder:${safeFolder}\n`], { type: 'text/plain' });
+  await uploadFileToNas(config, {
+    file: markerBlob,
+    folder: safeFolder,
+    filename: FOLDER_MARKER_FILE,
+    allowAnyFolder: true,
+  });
+  return safeFolder;
+}
+
+/**
+ * Streams an authenticated file from the Buffalo NAS Gateway
+ * (`GET ${NAS_GATEWAY_URL}/api/download/<relativePath>`).
+ * Optionally forwards Range headers for smooth HTML5 video playback.
+ */
+export async function fetchOriginalFromNas(
+  config: NasConfig,
+  relativePath: string,
+  rangeHeader?: string | null
+): Promise<Response> {
   if (!config.configured) {
     throw new Error('NAS_API_KEY is not configured on the server.');
   }
-  const normalized = normalizeNasRelativePath(relativePath);
+  const normalized = normalizeNasRelativePath(relativePath, false);
   if (!normalized) {
-    throw new Error('Invalid original file path.');
+    throw new Error('Invalid file path.');
   }
 
   const encoded = encodePathSegments(normalized);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${config.apiKey}`,
+  };
+  if (rangeHeader) {
+    headers.Range = rangeHeader;
+  }
+
   return fetchWithTimeout(
     `${config.gatewayUrl}/api/download/${encoded}`,
     {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${config.apiKey}`,
-      },
+      headers,
     },
-    45_000
+    60_000
   );
 }
 
 /**
- * Lists files inside a NAS folder (`GET ${NAS_GATEWAY_URL}/api/files?path=<folder>`).
- * Normalizes different JSON array/object shapes and extracts byte sizes accurately.
+ * Lists files and subfolders inside any NAS folder (`GET ${NAS_GATEWAY_URL}/api/files?path=<folder>`).
+ * Supports empty string `""` to list the project root directory.
  */
 export async function listNasFolder(config: NasConfig, folderPath: string): Promise<NasFileEntry[]> {
   if (!config.configured) {
     throw new Error('NAS_API_KEY is not configured on the server.');
   }
-  const normalizedFolder = normalizeNasRelativePath(folderPath);
-  if (!normalizedFolder) {
+  const normalizedFolder = normalizeNasRelativePath(folderPath || '', true);
+  if (normalizedFolder === null) {
     throw new Error('Invalid NAS folder path.');
   }
 
+  const query = normalizedFolder ? `?path=${encodeURIComponent(normalizedFolder)}` : '';
   const res = await fetchWithTimeout(
-    `${config.gatewayUrl}/api/files?path=${encodeURIComponent(normalizedFolder)}`,
+    `${config.gatewayUrl}/api/files${query}`,
     {
       method: 'GET',
       headers: {
@@ -615,7 +694,10 @@ export async function listNasFolder(config: NasConfig, folderPath: string): Prom
   }
 
   if (res.status === 502 || res.status === 503 || res.status === 504) {
-    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & { status?: number; nasOffline?: boolean };
+    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
+      status?: number;
+      nasOffline?: boolean;
+    };
     err.status = res.status;
     err.nasOffline = true;
     throw err;
@@ -642,10 +724,11 @@ export async function listNasFolder(config: NasConfig, folderPath: string): Prom
   const results: NasFileEntry[] = [];
   for (const item of rawList) {
     if (typeof item === 'string') {
+      if (isFolderMarkerFile(item)) continue;
       const name = sanitizeNasFilename(item);
       results.push({
         name,
-        path: `${normalizedFolder}/${name}`,
+        path: normalizedFolder ? `${normalizedFolder}/${name}` : name,
         size: 0,
         isDirectory: false,
       });
@@ -659,8 +742,10 @@ export async function listNasFolder(config: NasConfig, folderPath: string): Prom
       rec.type === 'directory' ||
       rec.type === 'dir' ||
       rec.type === 2;
-    const rawName = String(rec.name ?? rec.filename ?? (typeof rec.path === 'string' ? rec.path.split('/').pop() : '') ?? '').trim();
-    if (!rawName || rawName === '.' || rawName === '..') continue;
+    const rawName = String(
+      rec.name ?? rec.filename ?? (typeof rec.path === 'string' ? rec.path.split('/').pop() : '') ?? ''
+    ).trim();
+    if (!rawName || rawName === '.' || rawName === '..' || isFolderMarkerFile(rawName)) continue;
 
     const safeName = sanitizeNasFilename(rawName);
     const size = Math.max(0, Number(rec.size ?? rec.bytes ?? rec.fileSize ?? rec.sizeBytes ?? 0) || 0);
@@ -675,12 +760,17 @@ export async function listNasFolder(config: NasConfig, folderPath: string): Prom
 
     results.push({
       name: safeName,
-      path: `${normalizedFolder}/${safeName}`,
+      path: normalizedFolder ? `${normalizedFolder}/${safeName}` : safeName,
       size,
       isDirectory,
       modifiedAt,
     });
   }
+
+  results.sort((a, b) => {
+    if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  });
 
   return results;
 }

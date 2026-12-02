@@ -10,13 +10,16 @@ import type {
   DeliveryScope,
   GalleryViewsAnalyticsResponse,
   HeroLayout,
+  NasDriveListResponse,
   NasHealthStatus,
+  NasShareRecord,
   NasSyncResponse,
   NasTelemetryResponse,
   NasUploadResponse,
   PhotoComment,
   PortfolioItem,
   ProofingGalleryResponse,
+  PublicShareListResponse,
   ReactionType,
   WatermarkPreset,
 } from '../types';
@@ -64,6 +67,22 @@ export function getGalleryPinToken(slug: string): string {
 export function saveGalleryPinToken(slug: string, token: string): void {
   try {
     sessionStorage.setItem(`mwac_pin_${slug}`, token);
+  } catch {
+    // ignore
+  }
+}
+
+export function getSharePinToken(token: string): string {
+  try {
+    return sessionStorage.getItem(`mwac_share_pin_${token}`) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveSharePinToken(token: string, pinToken: string): void {
+  try {
+    sessionStorage.setItem(`mwac_share_pin_${token}`, pinToken);
   } catch {
     // ignore
   }
@@ -496,6 +515,246 @@ export async function updateBookingStatus(id: string, status: BookingStatus): Pr
 
 export async function deleteBooking(id: string): Promise<void> {
   await requestJson(`/api/admin/bookings/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------------------
+// Admin NAS Cloud Drive & Shared Event Link Endpoints
+// ---------------------------------------------------------------------------
+
+export async function fetchAdminNasFiles(folderPath = ''): Promise<NasDriveListResponse> {
+  const qs = folderPath ? `?path=${encodeURIComponent(folderPath)}` : '';
+  return requestJson<NasDriveListResponse>(`/api/admin/nas/files${qs}`);
+}
+
+export async function createAdminNasFolder(parentPath: string, name: string): Promise<{ path: string; name: string }> {
+  return requestJson('/api/admin/nas/folders', {
+    method: 'POST',
+    body: JSON.stringify({ parentPath, name }),
+  });
+}
+
+export function uploadAdminNasFile(
+  file: Blob,
+  folder: string,
+  filename: string,
+  onProgress?: (percent: number) => void
+): Promise<{ success: boolean; filename: string; path: string; sizeBytes: number; storage?: 'nas' | 'local' }> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('folder', folder);
+    form.append('filename', filename);
+    form.append('file', file, filename);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/admin/nas/upload', true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (inMemoryAdminToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryAdminToken}`);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: {
+        error?: string;
+        nasOffline?: boolean;
+        success?: boolean;
+        filename?: string;
+        path?: string;
+        sizeBytes?: number;
+        storage?: 'nas' | 'local';
+      } = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed.success) {
+        onProgress?.(100);
+        resolve({
+          success: true,
+          filename: parsed.filename || filename,
+          path: parsed.path || (folder ? `${folder}/${filename}` : filename),
+          sizeBytes: parsed.sizeBytes ?? file.size,
+          storage: parsed.storage,
+        });
+      } else {
+        reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading to NAS Drive'));
+    xhr.send(form);
+  });
+}
+
+export async function deleteAdminNasEntry(path: string, isDirectory: boolean): Promise<void> {
+  await requestJson('/api/admin/nas/files', {
+    method: 'DELETE',
+    body: JSON.stringify({ path, isDirectory }),
+  });
+}
+
+export async function fetchAdminNasShares(): Promise<NasShareRecord[]> {
+  const res = await requestJson<{ shares: NasShareRecord[] }>('/api/admin/nas/shares');
+  return res.shares;
+}
+
+export async function createAdminNasShare(payload: {
+  rootPath: string;
+  title: string;
+  description?: string;
+  allowUploads?: boolean;
+  maxFileMb?: number;
+  maxTotalMb?: number;
+  pin?: string;
+  expiresAt?: string;
+  createFolder?: boolean;
+}): Promise<NasShareRecord> {
+  const res = await requestJson<{ share: NasShareRecord }>('/api/admin/nas/shares', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.share;
+}
+
+export async function updateAdminNasShare(
+  id: string,
+  payload: Partial<{
+    title: string;
+    description: string;
+    allowUploads: boolean;
+    maxFileMb: number;
+    maxTotalMb: number;
+    pin: string;
+    clearPin: boolean;
+    expiresAt: string | null;
+    regenerateToken: boolean;
+    resetQuota: boolean;
+  }>
+): Promise<NasShareRecord> {
+  const res = await requestJson<{ share: NasShareRecord }>(`/api/admin/nas/shares/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+  return res.share;
+}
+
+export async function deleteAdminNasShare(id: string): Promise<void> {
+  await requestJson(`/api/admin/nas/shares/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// ---------------------------------------------------------------------------
+// Public Shared Event Portal Endpoints (/share/:token)
+// ---------------------------------------------------------------------------
+
+export async function fetchPublicShare(token: string, subPath = ''): Promise<PublicShareListResponse> {
+  const pinToken = getSharePinToken(token);
+  const qs = subPath ? `?path=${encodeURIComponent(subPath)}` : '';
+  return requestJson<PublicShareListResponse>(`/api/share/${encodeURIComponent(token)}${qs}`, {
+    headers: {
+      ...(pinToken ? { 'X-Share-Pin-Token': pinToken } : {}),
+    },
+  });
+}
+
+export async function verifyPublicSharePin(
+  token: string,
+  pin: string
+): Promise<{ verified: boolean; pinToken?: string }> {
+  return requestJson(`/api/share/${encodeURIComponent(token)}/verify-pin`, {
+    method: 'POST',
+    body: JSON.stringify({ pin }),
+  });
+}
+
+export async function createPublicShareFolder(
+  token: string,
+  name: string
+): Promise<{ subPath: string; name: string }> {
+  const pinToken = getSharePinToken(token);
+  return requestJson(`/api/share/${encodeURIComponent(token)}/folders`, {
+    method: 'POST',
+    headers: {
+      ...(pinToken ? { 'X-Share-Pin-Token': pinToken } : {}),
+    },
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function uploadPublicShareFile(
+  token: string,
+  file: Blob,
+  subPath: string,
+  filename: string,
+  onProgress?: (percent: number) => void
+): Promise<{
+  success: boolean;
+  filename: string;
+  subPath: string;
+  sizeBytes: number;
+  totalUploadedBytes: number;
+  remainingBytes: number;
+}> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('subPath', subPath);
+    form.append('filename', filename);
+    form.append('file', file, filename);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/share/${encodeURIComponent(token)}/upload`, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    const pinToken = getSharePinToken(token);
+    if (pinToken) {
+      xhr.setRequestHeader('X-Share-Pin-Token', pinToken);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: {
+        error?: string;
+        success?: boolean;
+        filename?: string;
+        subPath?: string;
+        sizeBytes?: number;
+        totalUploadedBytes?: number;
+        remainingBytes?: number;
+      } = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && parsed.success) {
+        onProgress?.(100);
+        resolve({
+          success: true,
+          filename: parsed.filename || filename,
+          subPath: parsed.subPath || filename,
+          sizeBytes: parsed.sizeBytes ?? file.size,
+          totalUploadedBytes: parsed.totalUploadedBytes ?? 0,
+          remainingBytes: parsed.remainingBytes ?? 0,
+        });
+      } else {
+        reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+      }
+    };
+
+    xhr.onerror = () => reject(new Error('Network error while uploading file'));
+    xhr.send(form);
+  });
 }
 
 export function formatBytes(bytes: number): string {
