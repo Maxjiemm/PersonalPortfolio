@@ -502,14 +502,14 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
               setSyncingNas(true);
               try {
                 const res = await syncPortfolioFromNas();
+                const relinked = res.relinked ?? 0;
                 const sizeUpdates = res.updatedSizes ?? 0;
-                if (res.imported > 0) {
-                  showToast(
-                    `Imported ${res.imported} ${res.imported === 1 ? 'photo' : 'photos'} from Buffalo NAS${
-                      sizeUpdates > 0 ? ` (${sizeUpdates} sizes updated)` : ''
-                    }`,
-                    'success'
-                  );
+                if (res.imported > 0 || relinked > 0) {
+                  const parts: string[] = [];
+                  if (relinked > 0) parts.push(`relinked ${relinked}`);
+                  if (res.imported > 0) parts.push(`imported ${res.imported}`);
+                  if (sizeUpdates > 0) parts.push(`updated ${sizeUpdates} sizes`);
+                  showToast(`NAS sync complete: ${parts.join(', ')}`, 'success');
                   await onRefresh();
                 } else if (sizeUpdates > 0) {
                   showToast(

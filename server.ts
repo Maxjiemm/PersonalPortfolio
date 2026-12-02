@@ -2356,15 +2356,37 @@ async function startServer() {
        VALUES (?, ?, '', '', '', '', ?, 1600, 1200, ?, ?, 0, 0, 0, datetime('now'))`
     );
     const updateSizeStmt = db.prepare('UPDATE portfolio_items SET size_bytes = ? WHERE id = ?');
+    const relinkStmt = db.prepare('UPDATE portfolio_items SET image_key = ?, size_bytes = ? WHERE id = ?');
 
+    const matchedRowIds = new Set<string>();
     let imported = 0;
+    let relinked = 0;
     let updatedSizes = 0;
     let skipped = 0;
     const tx = db.transaction(() => {
       for (const obj of discovered) {
-        const existing = existingMap.get(obj.key);
+        let existing = existingMap.get(obj.key);
+        let needsRelink = false;
+
+        if (!existing) {
+          const prefixedMatch = obj.key.match(/^portfolio\/portfolio_(.+)$/i);
+          const altKey = prefixedMatch
+            ? `portfolio/${prefixedMatch[1]}`
+            : obj.key.replace(/^portfolio\/(.+)$/i, 'portfolio/portfolio_$1');
+          const altRow = altKey !== obj.key ? existingMap.get(altKey) : undefined;
+          if (altRow && !matchedRowIds.has(altRow.id)) {
+            existing = altRow;
+            needsRelink = true;
+          }
+        }
+
         if (existing) {
-          if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
+          matchedRowIds.add(existing.id);
+          if (needsRelink) {
+            const nextSize = obj.size > 0 ? obj.size : Number(existing.size_bytes || 0);
+            relinkStmt.run(obj.key, nextSize, existing.id);
+            relinked++;
+          } else if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
             updateSizeStmt.run(obj.size, existing.id);
             updatedSizes++;
           } else {
@@ -2372,7 +2394,10 @@ async function startServer() {
           }
           continue;
         }
-        const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
+
+        const basename = (obj.key.split('/').pop() || '')
+          .replace(/^portfolio_/i, '')
+          .replace(/\.[^.]+$/, '');
         const title = HEX_ID_RE.test(basename) ? '' : basename.replace(/[-_]+/g, ' ').trim().slice(0, 120);
         insertStmt.run(randomHex(10), title, obj.key, obj.size, nextOrder++);
         imported++;
@@ -2380,7 +2405,7 @@ async function startServer() {
     });
     tx();
 
-    res.json({ imported, updatedSizes, skipped, totalFound: discovered.length });
+    res.json({ imported, relinked, updatedSizes, skipped, totalFound: discovered.length });
   });
 
   app.post('/api/admin/portfolio', requireAdmin, (req, res) => {

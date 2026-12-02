@@ -221,6 +221,7 @@ export interface NasUploadResponse {
 
 export interface NasSyncResponse {
   imported: number;
+  relinked?: number;
   updatedSizes?: number;
   skipped: number;
   totalFound: number;

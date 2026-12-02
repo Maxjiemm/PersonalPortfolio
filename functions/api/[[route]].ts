@@ -2320,14 +2320,41 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       let nextOrder = Number(maxRow?.max_order ?? -1) + 1;
 
       const statements: D1PreparedStatement[] = [];
+      const matchedRowIds = new Set<string>();
       let imported = 0;
+      let relinked = 0;
       let updatedSizes = 0;
       let skipped = 0;
 
       for (const obj of discovered) {
-        const existing = existingMap.get(obj.key);
+        let existing = existingMap.get(obj.key);
+        let needsRelink = false;
+
+        if (!existing) {
+          const prefixedMatch = obj.key.match(/^portfolio\/portfolio_(.+)$/i);
+          const altKey = prefixedMatch
+            ? `portfolio/${prefixedMatch[1]}`
+            : obj.key.replace(/^portfolio\/(.+)$/i, 'portfolio/portfolio_$1');
+          const altRow = altKey !== obj.key ? existingMap.get(altKey) : undefined;
+          if (altRow && !matchedRowIds.has(altRow.id)) {
+            existing = altRow;
+            needsRelink = true;
+          }
+        }
+
         if (existing) {
-          if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
+          matchedRowIds.add(existing.id);
+          if (needsRelink) {
+            const nextSize = obj.size > 0 ? obj.size : Number(existing.size_bytes || 0);
+            statements.push(
+              env.DB.prepare('UPDATE portfolio_items SET image_key = ?, size_bytes = ? WHERE id = ?').bind(
+                obj.key,
+                nextSize,
+                existing.id
+              )
+            );
+            relinked++;
+          } else if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
             statements.push(
               env.DB.prepare('UPDATE portfolio_items SET size_bytes = ? WHERE id = ?').bind(obj.size, existing.id)
             );
@@ -2337,7 +2364,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           }
           continue;
         }
-        const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
+
+        const basename = (obj.key.split('/').pop() || '')
+          .replace(/^portfolio_/i, '')
+          .replace(/\.[^.]+$/, '');
         const title = HEX_ID_RE.test(basename) ? '' : basename.replace(/[-_]+/g, ' ').trim().slice(0, 120);
         const id = randomHex(10);
         statements.push(
@@ -2355,6 +2385,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       return json({
         imported,
+        relinked,
         updatedSizes,
         skipped,
         totalFound: discovered.length,
