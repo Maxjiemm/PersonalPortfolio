@@ -199,6 +199,43 @@ export interface TermuxSystemMetrics {
   } | null;
 }
 
+export type NasAlertSeverity = 'info' | 'warning' | 'critical';
+
+export interface NasAlertConfig {
+  enabled: boolean;
+  recipientEmail: string;
+  lowBatteryPercent: number;
+  criticalBatteryPercent: number;
+  notifyWhenUnplugged: boolean;
+  tempWarningC: number;
+  tempCriticalC: number;
+  cpuWarningPercent: number;
+  memoryWarningPercent: number;
+  diskWarningPercent: number;
+  notifyOnNasOffline: boolean;
+  cooldownMinutes: number;
+}
+
+export interface NasActiveAlert {
+  code: string;
+  severity: NasAlertSeverity;
+  title: string;
+  message: string;
+  metricValue: string;
+  thresholdLabel: string;
+  shouldEmail: boolean;
+}
+
+export interface NasAlertLogItem {
+  id: string;
+  code: string;
+  severity: NasAlertSeverity;
+  title: string;
+  message: string;
+  emailStatus: 'sent' | 'not_configured' | 'failed' | 'cooldown';
+  createdAt: string;
+}
+
 export interface NasTelemetryResponse {
   gatewayUrl: string;
   projectName: string;
@@ -207,6 +244,10 @@ export interface NasTelemetryResponse {
   health: NasHealthStatus;
   termux: TermuxSystemMetrics;
   storage: Required<StorageBreakdown>;
+  alerts?: NasActiveAlert[];
+  alertConfig?: NasAlertConfig;
+  emailConfigured?: boolean;
+  recentAlerts?: NasAlertLogItem[];
   checkedAt: string;
 }
 

@@ -95,7 +95,7 @@ export function ProofingGalleryPage() {
     });
 
     try {
-      const updated = await setPhotoReaction(photoId, nextReaction);
+      const updated = await setPhotoReaction(photoId, nextReaction, slug);
       setData((curr) => {
         if (!curr) return curr;
         return {
@@ -119,7 +119,7 @@ export function ProofingGalleryPage() {
   };
 
   const handleSubmitComment = async (photoId: string, authorName: string, body: string) => {
-    const comment = await postPhotoComment(photoId, authorName, body);
+    const comment = await postPhotoComment(photoId, authorName, body, slug);
     setClientNameBanner(authorName);
     setData((curr) => {
       if (!curr) return curr;

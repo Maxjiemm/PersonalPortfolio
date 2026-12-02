@@ -25,6 +25,23 @@ import {
   validateNasUploadFolder,
   type NasFileEntry,
 } from './lib/nasGateway';
+import {
+  API_SECURITY_HEADERS,
+  MAX_STUDIO_UPLOAD_BYTES,
+  extractClientIpFromHeaders,
+  resolveSafeStreamHeaders,
+  validateAdminDriveUpload,
+  verifyMediaMagicBytes,
+} from './lib/security';
+import {
+  buildNasAlertEmail,
+  evaluateNasAlerts,
+  getDefaultNasAlertConfig,
+  sanitizeNasAlertConfig,
+  type NasActiveAlert,
+  type NasAlertConfig,
+  type NasAlertLogItem,
+} from './lib/nasAlerts';
 
 dotenv.config();
 
@@ -68,6 +85,189 @@ if (!photoColumns.some((col) => col.name === 'original_bytes')) {
 if (!photoColumns.some((col) => col.name === 'preview_bytes')) {
   db.exec('ALTER TABLE photos ADD COLUMN preview_bytes INTEGER NOT NULL DEFAULT 0');
   db.prepare('UPDATE photos SET preview_bytes = preview_size_bytes WHERE preview_bytes = 0 AND preview_size_bytes > 0').run();
+}
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket_key TEXT PRIMARY KEY,
+    hits INTEGER NOT NULL DEFAULT 1,
+    window_start INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS nas_alert_log (
+    id TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    email_status TEXT NOT NULL DEFAULT 'not_configured',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_nas_alert_log_code_time ON nas_alert_log(code, created_at DESC);
+`);
+
+function getReqClientIp(req: express.Request): string {
+  const fromHeaders = extractClientIpFromHeaders((name) => {
+    const val = req.headers[name.toLowerCase()];
+    return Array.isArray(val) ? val[0] : val;
+  });
+  if (fromHeaders !== 'unknown') return fromHeaders;
+  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function checkSqliteRateLimit(
+  bucketKey: string,
+  maxHits: number,
+  windowSeconds: number
+): { allowed: boolean; retryAfterSeconds: number } {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const existing = db
+    .prepare('SELECT hits, window_start FROM rate_limits WHERE bucket_key = ?')
+    .get(bucketKey) as { hits: number; window_start: number } | undefined;
+
+  if (!existing || nowSec - Number(existing.window_start) >= windowSeconds) {
+    db.prepare(
+      `INSERT INTO rate_limits (bucket_key, hits, window_start) VALUES (?, 1, ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET hits = 1, window_start = excluded.window_start`
+    ).run(bucketKey, nowSec);
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  const nextHits = Number(existing.hits) + 1;
+  if (nextHits > maxHits) {
+    return { allowed: false, retryAfterSeconds: Math.max(1, windowSeconds - (nowSec - Number(existing.window_start))) };
+  }
+  db.prepare('UPDATE rate_limits SET hits = ? WHERE bucket_key = ?').run(nextHits, bucketKey);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+function clearSqliteRateLimit(bucketKey: string): void {
+  db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').run(bucketKey);
+}
+
+function loadNasAlertConfigLocal(): NasAlertConfig {
+  const fallbackEmail = process.env.BOOKING_NOTIFY_EMAIL?.trim() || 'maxim.klinkhamer@gmail.com';
+  try {
+    const row = db.prepare("SELECT value FROM admin_settings WHERE key = 'nas_alert_config'").get() as
+      | { value: string }
+      | undefined;
+    if (row?.value) {
+      return sanitizeNasAlertConfig(JSON.parse(row.value) as Record<string, unknown>, fallbackEmail);
+    }
+  } catch {
+    // ignore parse errors
+  }
+  return getDefaultNasAlertConfig(fallbackEmail);
+}
+
+function saveNasAlertConfigLocal(config: NasAlertConfig): void {
+  db.prepare(
+    `INSERT INTO admin_settings (key, value, updated_at) VALUES ('nas_alert_config', ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  ).run(JSON.stringify(config));
+}
+
+function fetchRecentAlertLogsLocal(limit = 15): NasAlertLogItem[] {
+  const rows = db
+    .prepare('SELECT id, code, severity, title, message, email_status, created_at FROM nas_alert_log ORDER BY created_at DESC LIMIT ?')
+    .all(limit) as Record<string, unknown>[];
+  return rows.map((r) => ({
+    id: String(r.id),
+    code: String(r.code),
+    severity: (r.severity === 'critical' || r.severity === 'warning' ? r.severity : 'info') as NasAlertLogItem['severity'],
+    title: String(r.title),
+    message: String(r.message),
+    emailStatus: (r.email_status === 'sent' || r.email_status === 'failed' || r.email_status === 'cooldown'
+      ? r.email_status
+      : 'not_configured') as NasAlertLogItem['emailStatus'],
+    createdAt: String(r.created_at),
+  }));
+}
+
+async function sendNasAlertEmailLocal(
+  recipientEmail: string,
+  payload: { subject: string; text: string; html: string }
+): Promise<'sent' | 'not_configured' | 'failed'> {
+  const apiKey = process.env.RESEND_API_KEY?.trim();
+  if (!apiKey) return 'not_configured';
+  const fromEmail = process.env.RESEND_FROM_EMAIL?.trim() || 'max_with_a_camera <onboarding@resend.dev>';
+  const safeTo = recipientEmail.replace(/[\r\n]+/g, '').trim();
+  if (!safeTo || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(safeTo)) return 'failed';
+
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [safeTo],
+        subject: payload.subject.replace(/[\r\n]+/g, ' ').slice(0, 140),
+        html: payload.html,
+        text: payload.text,
+      }),
+    });
+    return response.ok ? 'sent' : 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+async function evaluateAndDispatchNasAlertsLocal(
+  health: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['health'],
+  termux: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['termux'],
+  gatewayUrl: string,
+  mode: 'nas' | 'local'
+): Promise<{
+  alerts: NasActiveAlert[];
+  alertConfig: NasAlertConfig;
+  emailConfigured: boolean;
+  recentAlerts: NasAlertLogItem[];
+  emailedCount: number;
+}> {
+  const alertConfig = loadNasAlertConfigLocal();
+  const alerts = evaluateNasAlerts(health, termux, alertConfig, mode);
+  const emailConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
+  let emailedCount = 0;
+
+  const emailCandidates = alertConfig.enabled ? alerts.filter((a) => a.shouldEmail) : [];
+  if (emailCandidates.length > 0) {
+    const cooldownModifier = `-${Math.max(5, alertConfig.cooldownMinutes)} minutes`;
+    const dueAlerts: NasActiveAlert[] = [];
+    for (const alert of emailCandidates) {
+      const recent = db
+        .prepare(
+          `SELECT id FROM nas_alert_log
+           WHERE code = ? AND email_status IN ('sent', 'not_configured')
+             AND created_at >= datetime('now', ?)
+           LIMIT 1`
+        )
+        .get(alert.code, cooldownModifier);
+      if (!recent) dueAlerts.push(alert);
+    }
+
+    if (dueAlerts.length > 0) {
+      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl });
+      const status = await sendNasAlertEmailLocal(alertConfig.recipientEmail, emailPayload);
+      if (status === 'sent') emailedCount = dueAlerts.length;
+      const insertLog = db.prepare(
+        `INSERT INTO nas_alert_log (id, code, severity, title, message, email_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
+      );
+      for (const alert of dueAlerts) {
+        insertLog.run(randomHex(10), alert.code, alert.severity, alert.title, alert.message, status);
+      }
+    }
+  }
+
+  return {
+    alerts,
+    alertConfig,
+    emailConfigured,
+    recentAlerts: fetchRecentAlertLogsLocal(15),
+    emailedCount,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -638,6 +838,20 @@ seedInitialData();
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Baseline security headers on all responses (iframe-safe)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    if (req.path.startsWith('/api/')) {
+      for (const [k, v] of Object.entries(API_SECURITY_HEADERS)) {
+        res.setHeader(k, v);
+      }
+    }
+    next();
+  });
 
   // Admin Auth Middleware
   const requireAdmin: express.RequestHandler = (req, res, next) => {
@@ -680,6 +894,10 @@ async function startServer() {
           res.status(400).json({ error: 'Missing or empty file field' });
           return;
         }
+        if (file.size > MAX_STUDIO_UPLOAD_BYTES) {
+          res.status(413).json({ error: 'File exceeds the 95 MB upload ceiling.' });
+          return;
+        }
 
         const safeFolder = validateNasUploadFolder(rawFolder);
         if (!safeFolder) {
@@ -689,6 +907,11 @@ async function startServer() {
 
         const fallbackName = file instanceof File && file.name ? file.name : 'photo.jpg';
         const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+        const magicCheck = await verifyMediaMagicBytes(file, safeFilename, 'image-only');
+        if (!magicCheck.ok) {
+          res.status(400).json({ error: magicCheck.reason || 'Invalid image file signature' });
+          return;
+        }
         const nasConfig = getCurrentNasConfig();
 
         if (nasConfig.configured) {
@@ -776,6 +999,11 @@ async function startServer() {
         }
         const fallbackName = file instanceof File && file.name ? file.name : 'file.bin';
         const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+        const driveCheck = await validateAdminDriveUpload(file, safeFilename);
+        if (!driveCheck.ok) {
+          res.status(400).json({ error: driveCheck.reason || 'Blocked file type or signature' });
+          return;
+        }
         const nasConfig = getCurrentNasConfig();
 
         if (nasConfig.configured) {
@@ -832,6 +1060,12 @@ async function startServer() {
     express.raw({ type: 'multipart/form-data', limit: '98mb' }),
     async (req, res) => {
       const token = String(req.params.token || '');
+      const rl = checkSqliteRateLimit(`supload:${getReqClientIp(req)}:${token}`, 40, 900);
+      if (!rl.allowed) {
+        res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+        res.status(429).json({ error: 'Upload rate limit reached. Please wait a few minutes and try again.' });
+        return;
+      }
       const share = db.prepare('SELECT * FROM nas_shares WHERE token = ?').get(token) as
         | Record<string, unknown>
         | undefined;
@@ -895,6 +1129,11 @@ async function startServer() {
           res.status(400).json({
             error: 'Only photos (JPG, PNG, WebP, GIF, HEIC) and videos (MP4, MOV, M4V, WebM) can be uploaded.',
           });
+          return;
+        }
+        const magicCheck = await verifyMediaMagicBytes(file, safeOrigName, 'image-or-video');
+        if (!magicCheck.ok) {
+          res.status(400).json({ error: magicCheck.reason || 'File failed security signature verification.' });
           return;
         }
 
@@ -976,11 +1215,20 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Local disk preview fallback route (used only locally when NAS_API_KEY is unset; never serves /originals/)
+  // Local disk preview fallback route (used only locally when NAS_API_KEY is unset; strictly allows only portfolio/* and <slug>/previews/*)
   app.get('/api/local-media/*', (req, res) => {
-    const rawKey = decodeURIComponent(req.path.replace(/^\/api\/local-media\//, ''));
+    let rawKey = '';
+    try {
+      rawKey = decodeURIComponent(req.path.replace(/^\/api\/local-media\//, ''));
+    } catch {
+      res.status(400).json({ error: 'Invalid media path' });
+      return;
+    }
     const normalized = normalizeNasRelativePath(rawKey);
-    if (!normalized || normalized.split('/').includes('originals')) {
+    const parts = normalized ? normalized.split('/') : [];
+    const isPublicPortfolio = parts.length === 2 && parts[0] === 'portfolio';
+    const isPublicPreview = parts.length === 3 && parts[1] === 'previews';
+    if (!normalized || (!isPublicPortfolio && !isPublicPreview)) {
       res.status(403).json({ error: 'Direct access forbidden' });
       return;
     }
@@ -989,23 +1237,23 @@ async function startServer() {
       res.status(404).json({ error: 'Media file not found' });
       return;
     }
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; sandbox");
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.sendFile(targetPath);
   });
 
-  // Public NAS Gateway Health Probe (for Offline Resilience Banner)
+  // Public NAS Gateway Health Probe (omits internal root counts)
   app.get('/api/nas/health', async (_req, res) => {
     const nasConfig = getCurrentNasConfig();
     const health = await checkNasHealth(nasConfig, 4000);
     if (!nasConfig.configured) {
-      // Local disk fallback mode: still surface real gateway health without blocking local preview images
       res.json({
         online: true,
         nasConnected: health.nasConnected,
         gatewayOnline: health.online,
         status: health.online ? health.status : 'local',
         latencyMs: health.latencyMs,
-        itemsInRoot: health.itemsInRoot,
         mode: 'local',
       });
       return;
@@ -1015,8 +1263,38 @@ async function startServer() {
       nasConnected: health.nasConnected,
       status: health.status,
       latencyMs: health.latencyMs,
-      itemsInRoot: health.itemsInRoot,
       mode: 'nas',
+    });
+  });
+
+  // Optional 24/7 Termux Watchdog Alert Trigger (authenticated via NAS_API_KEY Bearer secret)
+  app.post('/api/nas/watchdog', async (req, res) => {
+    const nasConfig = getCurrentNasConfig();
+    if (!nasConfig.configured) {
+      res.status(503).json({ error: 'NAS_API_KEY is not configured.' });
+      return;
+    }
+    const auth = String(req.headers.authorization || '');
+    const m = auth.match(/^Bearer\s+(.+)$/i);
+    const bearer = m ? m[1].trim() : '';
+    if (!bearer || !constantTimeStringEqual(bearer, nasConfig.apiKey)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const rl = checkSqliteRateLimit(`watchdog:${getReqClientIp(req)}`, 30, 600);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many watchdog checks' });
+      return;
+    }
+    const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
+    const alertState = await evaluateAndDispatchNasAlertsLocal(health, termux, nasConfig.gatewayUrl, 'nas');
+    res.json({
+      ok: true,
+      online: health.online && health.nasConnected,
+      activeAlertCount: alertState.alerts.length,
+      emailedCount: alertState.emailedCount,
+      checkedAt: new Date().toISOString(),
     });
   });
 
@@ -1108,9 +1386,15 @@ async function startServer() {
     });
   });
 
-  // Verify Client Access PIN
+  // Verify Client Access PIN (Rate-Limited)
   app.post('/api/galleries/:slug/verify-pin', (req, res) => {
     const slug = sanitizeSlug(req.params.slug);
+    const rl = checkSqliteRateLimit(`gpin:${getReqClientIp(req)}:${slug}`, 8, 900);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many PIN attempts. Please wait a few minutes before trying again.' });
+      return;
+    }
     const pin = String(req.body?.pin || '').trim();
     const g = db.prepare('SELECT id, access_pin_hash FROM galleries WHERE slug = ?').get(slug) as
       | { id: string; access_pin_hash: string | null }
@@ -1128,6 +1412,7 @@ async function startServer() {
       res.status(401).json({ error: 'Incorrect access PIN' });
       return;
     }
+    clearSqliteRateLimit(`gpin:${getReqClientIp(req)}:${slug}`);
     const pinToken = signToken({ role: 'gallery_pin', galleryId: g.id }, 60 * 60 * 24);
     res.json({ verified: true, pinToken });
   });
@@ -1258,7 +1543,7 @@ async function startServer() {
     res.json({ requiresPin: false, gallery: baseGallery, photos });
   });
 
-  // Like / Dislike Toggle
+  // Like / Dislike Toggle (Enforces parent gallery PIN when set)
   app.post('/api/photos/:photoId/reaction', (req, res) => {
     const photoId = req.params.photoId;
     const sessionId = String(req.body?.sessionId || '').trim().slice(0, 80);
@@ -1268,10 +1553,30 @@ async function startServer() {
       return;
     }
 
-    const exists = db.prepare('SELECT id FROM photos WHERE id = ?').get(photoId);
-    if (!exists) {
+    const photoRow = db
+      .prepare(
+        `SELECT p.id, p.gallery_id, g.access_pin_hash
+         FROM photos p INNER JOIN galleries g ON g.id = p.gallery_id
+         WHERE p.id = ?`
+      )
+      .get(photoId) as { id: string; gallery_id: string; access_pin_hash: string | null } | undefined;
+    if (!photoRow) {
       res.status(404).json({ error: 'Photo not found' });
       return;
+    }
+    if (photoRow.access_pin_hash) {
+      let unlocked = isAdminAuthenticated(req);
+      const pinTok = String(req.headers['x-gallery-pin-token'] || '').trim();
+      if (!unlocked && pinTok) {
+        const decoded = verifyToken(pinTok);
+        if (decoded && decoded.role === 'gallery_pin' && decoded.galleryId === photoRow.gallery_id) {
+          unlocked = true;
+        }
+      }
+      if (!unlocked) {
+        res.status(401).json({ error: 'Gallery access PIN required' });
+        return;
+      }
     }
 
     if (reaction === 'like' || reaction === 'dislike') {
@@ -1301,8 +1606,14 @@ async function startServer() {
     });
   });
 
-  // Named Comments
+  // Named Comments (Rate-Limited + Enforces parent gallery PIN when set)
   app.post('/api/photos/:photoId/comments', (req, res) => {
+    const rl = checkSqliteRateLimit(`comment:${getReqClientIp(req)}`, 20, 900);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many comments submitted. Please wait a moment.' });
+      return;
+    }
     const photoId = req.params.photoId;
     const authorName = String(req.body?.authorName || '').trim().slice(0, 80);
     const commentBody = String(req.body?.body || '').trim().slice(0, 1200);
@@ -1311,10 +1622,30 @@ async function startServer() {
       return;
     }
 
-    const exists = db.prepare('SELECT id FROM photos WHERE id = ?').get(photoId);
-    if (!exists) {
+    const photoRow = db
+      .prepare(
+        `SELECT p.id, p.gallery_id, g.access_pin_hash
+         FROM photos p INNER JOIN galleries g ON g.id = p.gallery_id
+         WHERE p.id = ?`
+      )
+      .get(photoId) as { id: string; gallery_id: string; access_pin_hash: string | null } | undefined;
+    if (!photoRow) {
       res.status(404).json({ error: 'Photo not found' });
       return;
+    }
+    if (photoRow.access_pin_hash) {
+      let unlocked = isAdminAuthenticated(req);
+      const pinTok = String(req.headers['x-gallery-pin-token'] || '').trim();
+      if (!unlocked && pinTok) {
+        const decoded = verifyToken(pinTok);
+        if (decoded && decoded.role === 'gallery_pin' && decoded.galleryId === photoRow.gallery_id) {
+          unlocked = true;
+        }
+      }
+      if (!unlocked) {
+        res.status(401).json({ error: 'Gallery access PIN required' });
+        return;
+      }
     }
 
     const id = randomHex(12);
@@ -1399,11 +1730,17 @@ async function startServer() {
         }
         if (upstream.ok) {
           const arrBuf = await upstream.arrayBuffer();
-          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
-          res.setHeader(
-            'Content-Disposition',
-            `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
-          );
+          const safeStream = resolveSafeStreamHeaders({
+            upstreamContentType: upstream.headers.get('content-type'),
+            filename: safeFilename,
+            fallbackMime: guessMediaMime(safeFilename),
+            forceDownload: !inlineView,
+          });
+          res.setHeader('Content-Type', safeStream.contentType);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+          res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+          res.setHeader('Content-Disposition', `${safeStream.disposition}; filename="${safeFilename}"`);
           res.setHeader('Cache-Control', 'private, max-age=300');
           res.send(Buffer.from(arrBuf));
           return;
@@ -1726,6 +2063,12 @@ async function startServer() {
       res.status(403).json({ error: 'Invalid request origin' });
       return;
     }
+    const rl = checkSqliteRateLimit(`admin_login:${getReqClientIp(req)}`, 6, 900);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes before trying again.' });
+      return;
+    }
     const candidate = String(req.body?.password || '');
     let valid = false;
 
@@ -1745,6 +2088,7 @@ async function startServer() {
       res.status(401).json({ error: 'Invalid admin password' });
       return;
     }
+    clearSqliteRateLimit(`admin_login:${getReqClientIp(req)}`);
     const jwt = signToken({ role: 'admin' });
     setAdminCookie(res, jwt, 60 * 60 * 24 * 7);
     res.json({ authenticated: true, sessionToken: jwt });
@@ -1759,21 +2103,73 @@ async function startServer() {
     res.json({ authenticated: false });
   });
 
-  // Admin NAS & Termux Phone Telemetry Probe
+  // Admin NAS & Termux Phone Telemetry Probe + Automated Alert Engine
   app.get('/api/admin/nas/telemetry', requireAdmin, async (_req, res) => {
     const nasConfig = getCurrentNasConfig();
     const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
     const storage = computeStorageBreakdown();
+    const mode = nasConfig.configured ? 'nas' : 'local';
+    const alertState = await evaluateAndDispatchNasAlertsLocal(health, termux, nasConfig.gatewayUrl, mode);
 
     res.json({
       gatewayUrl: nasConfig.gatewayUrl,
       projectName: nasConfig.projectName,
       configured: nasConfig.configured,
-      mode: nasConfig.configured ? 'nas' : 'local',
+      mode,
       health,
       termux,
       storage,
+      alerts: alertState.alerts,
+      alertConfig: alertState.alertConfig,
+      emailConfigured: alertState.emailConfigured,
+      recentAlerts: alertState.recentAlerts,
       checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.patch('/api/admin/nas/alerts/config', requireAdmin, (req, res) => {
+    const fallbackEmail = process.env.BOOKING_NOTIFY_EMAIL?.trim() || 'maxim.klinkhamer@gmail.com';
+    const current = loadNasAlertConfigLocal();
+    const merged = sanitizeNasAlertConfig({ ...current, ...(req.body || {}) }, fallbackEmail);
+    saveNasAlertConfigLocal(merged);
+    res.json({
+      alertConfig: merged,
+      emailConfigured: Boolean(process.env.RESEND_API_KEY?.trim()),
+    });
+  });
+
+  app.post('/api/admin/nas/alerts/test', requireAdmin, async (_req, res) => {
+    const nasConfig = getCurrentNasConfig();
+    const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
+    const alertConfig = loadNasAlertConfigLocal();
+    const testAlerts: NasActiveAlert[] = [
+      {
+        code: 'battery_low_unplugged',
+        severity: 'warning',
+        title: 'Test Notification — Termux & NAS Alerting Active',
+        message: `Warnings will email ${alertConfig.recipientEmail} when the phone is unplugged below ${alertConfig.lowBatteryPercent}%, temperature exceeds ${alertConfig.tempWarningC}°C, or the NAS goes offline.`,
+        metricValue: 'Test Check',
+        thresholdLabel: 'Manual test',
+        shouldEmail: true,
+      },
+    ];
+    const payload = buildNasAlertEmail({
+      alerts: testAlerts,
+      health,
+      termux,
+      gatewayUrl: nasConfig.gatewayUrl,
+      isTest: true,
+    });
+    const emailStatus = await sendNasAlertEmailLocal(alertConfig.recipientEmail, payload);
+    db.prepare(
+      `INSERT INTO nas_alert_log (id, code, severity, title, message, email_status, created_at)
+       VALUES (?, 'test_alert', 'info', ?, ?, ?, datetime('now'))`
+    ).run(randomHex(10), 'Test Alert Email', `Sent to ${alertConfig.recipientEmail}`, emailStatus);
+
+    res.json({
+      emailStatus,
+      recipientEmail: alertConfig.recipientEmail,
+      recentAlerts: fetchRecentAlertLogsLocal(15),
     });
   });
 
@@ -2561,6 +2957,12 @@ async function startServer() {
   // -------------------------------------------------------------------------
   app.post('/api/share/:token/verify-pin', (req, res) => {
     const token = String(req.params.token || '');
+    const rl = checkSqliteRateLimit(`spin:${getReqClientIp(req)}:${token}`, 8, 900);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many PIN attempts. Please wait a few minutes before trying again.' });
+      return;
+    }
     const pin = String(req.body?.pin || '').trim();
     const share = db.prepare('SELECT id, access_pin_hash, expires_at FROM nas_shares WHERE token = ?').get(token) as
       | Record<string, unknown>
@@ -2581,6 +2983,7 @@ async function startServer() {
       res.status(401).json({ error: 'Incorrect event PIN' });
       return;
     }
+    clearSqliteRateLimit(`spin:${getReqClientIp(req)}:${token}`);
     const pinToken = signToken({ role: 'share_pin', shareId: String(share.id) }, 60 * 60 * 24);
     res.json({ verified: true, pinToken });
   });
@@ -2640,15 +3043,18 @@ async function startServer() {
           });
           return;
         }
-        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
-        const safeCt =
-          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
-            ? upstreamCt
-            : guessMediaMime(safeName);
+        const safeStream = resolveSafeStreamHeaders({
+          upstreamContentType: upstream.headers.get('content-type'),
+          filename: safeName,
+          fallbackMime: guessMediaMime(safeName),
+          forceDownload: download,
+        });
         res.status(upstream.status === 206 ? 206 : 200);
-        res.setHeader('Content-Type', safeCt);
+        res.setHeader('Content-Type', safeStream.contentType);
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+        res.setHeader('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
         res.setHeader('Cache-Control', 'private, max-age=300');
         const contentRange = upstream.headers.get('content-range');
         if (contentRange) res.setHeader('Content-Range', contentRange);
@@ -2668,13 +3074,28 @@ async function startServer() {
       res.status(404).json({ error: 'File not found' });
       return;
     }
+    const safeStream = resolveSafeStreamHeaders({
+      upstreamContentType: null,
+      filename: safeName,
+      fallbackMime: guessMediaMime(safeName),
+      forceDownload: download,
+    });
+    res.setHeader('Content-Type', safeStream.contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+    res.setHeader('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
     res.sendFile(localFile);
   });
 
   app.post('/api/share/:token/folders', async (req, res) => {
     const token = String(req.params.token || '');
+    const rl = checkSqliteRateLimit(`sfolder:${getReqClientIp(req)}:${token}`, 10, 3600);
+    if (!rl.allowed) {
+      res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+      res.status(429).json({ error: 'Too many folders created. Please wait before creating another.' });
+      return;
+    }
     const share = db.prepare('SELECT * FROM nas_shares WHERE token = ?').get(token) as
       | Record<string, unknown>
       | undefined;
@@ -2717,6 +3138,12 @@ async function startServer() {
 
     const nasConfig = getCurrentNasConfig();
     if (nasConfig.configured) {
+      const existingRoot = await listNasFolder(nasConfig, String(share.root_path)).catch(() => []);
+      const existingDirs = existingRoot.filter((e) => e.isDirectory);
+      if (existingDirs.length >= 50 && !existingDirs.some((d) => d.name === safeName)) {
+        res.status(403).json({ error: 'Maximum number of guest upload folders reached for this event.' });
+        return;
+      }
       try {
         await createNasFolder(nasConfig, targetFolder);
         res.status(201).json({ subPath: safeName, name: safeName });
@@ -2918,15 +3345,18 @@ async function startServer() {
           });
           return;
         }
-        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
-        const safeCt =
-          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
-            ? upstreamCt
-            : guessMediaMime(safeName);
+        const safeStream = resolveSafeStreamHeaders({
+          upstreamContentType: upstream.headers.get('content-type'),
+          filename: safeName,
+          fallbackMime: guessMediaMime(safeName),
+          forceDownload: download,
+        });
         res.status(upstream.status === 206 ? 206 : 200);
-        res.setHeader('Content-Type', safeCt);
+        res.setHeader('Content-Type', safeStream.contentType);
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+        res.setHeader('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
         res.setHeader('Cache-Control', 'private, max-age=120');
         const contentRange = upstream.headers.get('content-range');
         if (contentRange) res.setHeader('Content-Range', contentRange);
@@ -2945,8 +3375,17 @@ async function startServer() {
       res.status(404).json({ error: 'File not found' });
       return;
     }
+    const safeStream = resolveSafeStreamHeaders({
+      upstreamContentType: null,
+      filename: safeName,
+      fallbackMime: guessMediaMime(safeName),
+      forceDownload: download,
+    });
+    res.setHeader('Content-Type', safeStream.contentType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+    res.setHeader('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
     res.sendFile(localFile);
   });
 
@@ -3110,6 +3549,10 @@ async function startServer() {
     const rootPath = normalizeNasRelativePath(String(body.rootPath || ''), false);
     if (!rootPath) {
       res.status(400).json({ error: 'Choose a valid NAS folder path to share (e.g. drive/summer-bbq)' });
+      return;
+    }
+    if (rootPath.split('/').includes('originals')) {
+      res.status(403).json({ error: 'Protected client /originals folders cannot be shared via public event links.' });
       return;
     }
     const title = String(body.title || rootPath.split('/').pop() || 'Shared Event')

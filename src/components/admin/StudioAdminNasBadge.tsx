@@ -1,5 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Battery, BatteryCharging, Cpu, HardDrive, Thermometer, WifiOff } from 'lucide-react';
+import {
+  AlertOctagon,
+  AlertTriangle,
+  Battery,
+  BatteryCharging,
+  BatteryWarning,
+  Cpu,
+  HardDrive,
+  Thermometer,
+  WifiOff,
+} from 'lucide-react';
 import { fetchAdminNasTelemetry, formatBytes } from '../../lib/api';
 import type { NasOverviewStatus, NasTelemetryResponse } from '../../types';
 import { NasTelemetryModal } from './NasTelemetryModal';
@@ -8,6 +18,18 @@ interface StudioAdminNasBadgeProps {
   /** Fallback overview telemetry while initial background probe completes */
   overviewNas?: NasOverviewStatus;
   storageUsedBytes?: number;
+}
+
+function getChargingState(battery: NonNullable<NasTelemetryResponse['termux']['battery']>): boolean | null {
+  const status = (battery.status || '').toUpperCase().trim();
+  const plugged = (battery.plugged || '').toUpperCase().trim();
+  if (status.includes('DISCHARG') || status.includes('NOT_CHARG')) return false;
+  if (status.includes('CHARG') || status === 'FULL') return true;
+  if (plugged === 'UNPLUGGED' || plugged === 'NONE') return false;
+  if (plugged.includes('AC') || plugged.includes('USB') || plugged.includes('WIRELESS') || plugged.includes('PLUGGED')) {
+    return true;
+  }
+  return null;
 }
 
 /**
@@ -64,62 +86,106 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
     termux?.available && termux.battery?.percentage !== null && termux.battery?.percentage !== undefined
       ? Math.round(termux.battery.percentage)
       : null;
-  const isCharging = Boolean(
-    termux?.battery?.status?.toUpperCase().includes('CHARG') &&
-      !termux?.battery?.status?.toUpperCase().includes('DISCHARG')
+  const chargingState = termux?.battery ? getChargingState(termux.battery) : null;
+  const isCharging = chargingState === true;
+  const isUnplugged = chargingState === false;
+
+  const lowBatteryThreshold = telemetry?.alertConfig?.lowBatteryPercent ?? 30;
+  const tempWarnThreshold = telemetry?.alertConfig?.tempWarningC ?? 48;
+  const isLowUnpluggedBattery = batteryPct !== null && isUnplugged && batteryPct <= lowBatteryThreshold;
+  const isHotTemp = peakTemp !== null && peakTemp >= tempWarnThreshold;
+
+  const activeWarnings = (telemetry?.alerts || []).filter(
+    (a) => a.severity === 'critical' || a.severity === 'warning'
   );
+  const hasCritical = activeWarnings.some((a) => a.severity === 'critical');
+  const hasWarning = activeWarnings.length > 0;
+
+  const borderToneClass = hasCritical
+    ? 'border-[#9F4A54]/70 bg-[#9F4A54]/8 hover:border-[#9F4A54] dark:border-[#E18993]/55 dark:bg-[#9F4A54]/14 dark:hover:border-[#E18993]'
+    : hasWarning
+      ? 'border-amber-600/60 bg-amber-500/8 hover:border-amber-700 dark:border-amber-400/50 dark:bg-amber-500/10 dark:hover:border-amber-300'
+      : 'border-[#DCD5CA] bg-[#F3EFE9]/75 hover:border-[#181715] hover:bg-[#EFEAE2] dark:border-[#2C2C32] dark:bg-[#161619] dark:hover:border-[#F5F3EE] dark:hover:bg-[#1E1E22]';
 
   return (
     <>
       <button
         type="button"
         onClick={() => setModalOpen(true)}
-        title="Inspect Buffalo NAS connection & Termux phone hardware telemetry"
-        className="group inline-flex items-center gap-2.5 border border-[#DCD5CA] bg-[#F3EFE9]/75 px-3 py-1.5 text-left transition-colors hover:border-[#181715] hover:bg-[#EFEAE2] dark:border-[#2C2C32] dark:bg-[#161619] dark:hover:border-[#F5F3EE] dark:hover:bg-[#1E1E22]"
+        title="Inspect Buffalo NAS connection, Termux phone health, and email alerts"
+        className={`group inline-flex items-center gap-2.5 border px-3 py-1.5 text-left transition-colors ${borderToneClass}`}
       >
-        {/* Live NAS Status Indicator + Icon */}
-        <span className="relative flex h-6 w-6 shrink-0 items-center justify-center border border-[#DCD5CA] bg-[#FAF8F5] dark:border-[#2C2C32] dark:bg-[#111113]">
-          {online || isLocal ? (
-            <HardDrive className="h-3.5 w-3.5 text-[#181715] dark:text-[#F5F3EE]" />
+        {/* Status Icon */}
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center border border-[#DCD5CA] bg-[#FAF8F5] dark:border-[#2C2C32] dark:bg-[#111113]">
+          {!online && !isLocal ? (
+            <WifiOff className="h-3.5 w-3.5 text-[#9F4A54] dark:text-[#E18993]" />
+          ) : hasCritical ? (
+            <AlertOctagon className="h-3.5 w-3.5 text-[#9F4A54] dark:text-[#E18993]" />
+          ) : hasWarning ? (
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-700 dark:text-amber-300" />
           ) : (
-            <WifiOff className="h-3.5 w-3.5 text-[#9F4A54]" />
+            <HardDrive className="h-3.5 w-3.5 text-[#181715] dark:text-[#F5F3EE]" />
           )}
-          <span
-            aria-hidden="true"
-            className={`absolute -right-1 -top-1 h-2 w-2 rounded-full border border-[#FAF8F5] dark:border-[#111113] ${
-              isLocal
-                ? 'bg-amber-500'
-                : online
-                  ? 'bg-[#15803D] dark:bg-[#34D399]'
-                  : 'bg-[#9F4A54]'
-            }`}
-          />
         </span>
 
         {/* Primary Status & Tracked Storage */}
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 text-[11px] font-medium leading-none text-[#181715] dark:text-[#F5F3EE]">
-            <span>{isLocal ? 'Local Disk' : online ? 'Buffalo NAS' : 'NAS Offline'}</span>
-            <span className="text-[#B8B1A6] dark:text-[#3A3A42]">·</span>
-            <span className="font-mono text-[11px] tabular-nums text-[#6E685F] dark:text-[#9A958C]">
-              {formatBytes(totalBytes)}
+            <span className="whitespace-nowrap">
+              {isLocal ? 'Local Disk' : online ? 'Buffalo NAS' : 'NAS Offline'}
             </span>
+            {hasWarning ? (
+              <>
+                <span className="text-[#B8B1A6] dark:text-[#3A3A42]">·</span>
+                <span
+                  className={`inline-flex items-center gap-1 whitespace-nowrap font-mono text-[10px] font-semibold uppercase tracking-wide ${
+                    hasCritical
+                      ? 'text-[#8A2F3A] dark:text-[#E18993]'
+                      : 'text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  {activeWarnings.length} {activeWarnings.length === 1 ? 'Alert' : 'Alerts'}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-[#B8B1A6] dark:text-[#3A3A42]">·</span>
+                <span className="font-mono text-[11px] tabular-nums text-[#6E685F] dark:text-[#9A958C]">
+                  {formatBytes(totalBytes)}
+                </span>
+              </>
+            )}
           </div>
 
-          {/* Real-time inline Termux hardware mini-strip (only renders real reported sensors) */}
+          {/* Real-time inline Termux hardware mini-strip */}
           <div className="mt-1 flex items-center gap-2 font-mono text-[10px] leading-none tabular-nums text-[#6E685F] dark:text-[#9A958C]">
             {cpuPct !== null || peakTemp !== null || batteryPct !== null ? (
               <>
-                {cpuPct !== null && (
-                  <span className="inline-flex items-center gap-0.5" title="Termux Phone CPU Load">
-                    <Cpu className="h-2.5 w-2.5" />
-                    {cpuPct}%
+                {batteryPct !== null && (
+                  <span
+                    className={`inline-flex items-center gap-0.5 ${
+                      isLowUnpluggedBattery
+                        ? 'font-semibold text-[#8A2F3A] dark:text-[#E18993]'
+                        : isUnplugged
+                          ? 'text-amber-800 dark:text-amber-300'
+                          : ''
+                    }`}
+                    title={isCharging ? 'Phone Battery (Charging)' : isUnplugged ? 'Phone Battery (Not Charging)' : 'Phone Battery'}
+                  >
+                    {isCharging ? (
+                      <BatteryCharging className="h-2.5 w-2.5 text-[#15803D] dark:text-[#34D399]" />
+                    ) : isLowUnpluggedBattery ? (
+                      <BatteryWarning className="h-2.5 w-2.5" />
+                    ) : (
+                      <Battery className="h-2.5 w-2.5" />
+                    )}
+                    {batteryPct}%{isUnplugged ? ' unplugged' : ''}
                   </span>
                 )}
                 {peakTemp !== null && (
                   <span
                     className={`inline-flex items-center gap-0.5 ${
-                      peakTemp >= 60 ? 'text-[#9F4A54] dark:text-[#E18993]' : ''
+                      isHotTemp ? 'font-semibold text-[#8A2F3A] dark:text-[#E18993]' : ''
                     }`}
                     title="Peak Thermal Sensor"
                   >
@@ -127,14 +193,10 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
                     {peakTemp}°C
                   </span>
                 )}
-                {batteryPct !== null && (
-                  <span className="inline-flex items-center gap-0.5" title="Phone Battery">
-                    {isCharging ? (
-                      <BatteryCharging className="h-2.5 w-2.5 text-[#15803D] dark:text-[#34D399]" />
-                    ) : (
-                      <Battery className="h-2.5 w-2.5" />
-                    )}
-                    {batteryPct}%
+                {cpuPct !== null && (
+                  <span className="inline-flex items-center gap-0.5" title="Termux Phone CPU Load">
+                    <Cpu className="h-2.5 w-2.5" />
+                    {cpuPct}%
                   </span>
                 )}
               </>
@@ -149,7 +211,11 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
         </div>
       </button>
 
-      <NasTelemetryModal open={modalOpen} onClose={() => setModalOpen(false)} />
+      <NasTelemetryModal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        onTelemetryUpdated={(next) => setTelemetry(next)}
+      />
     </>
   );
 }

@@ -10,6 +10,8 @@ import type {
   DeliveryScope,
   GalleryViewsAnalyticsResponse,
   HeroLayout,
+  NasAlertConfig,
+  NasAlertLogItem,
   NasDriveListResponse,
   NasHealthStatus,
   NasShareRecord,
@@ -245,17 +247,27 @@ export async function verifyGalleryPin(slug: string, pin: string): Promise<{ ver
 
 export async function setPhotoReaction(
   photoId: string,
-  reaction: ReactionType
+  reaction: ReactionType,
+  gallerySlug?: string
 ): Promise<{ photoId: string; userReaction: ReactionType; likesCount: number; dislikesCount: number }> {
+  const pinToken = gallerySlug ? getGalleryPinToken(gallerySlug) : '';
   return requestJson(`/api/photos/${encodeURIComponent(photoId)}/reaction`, {
     method: 'POST',
+    headers: pinToken ? { 'X-Gallery-Pin-Token': pinToken } : undefined,
     body: JSON.stringify({ sessionId: getOrCreateSessionId(), reaction }),
   });
 }
 
-export async function postPhotoComment(photoId: string, authorName: string, body: string): Promise<PhotoComment> {
+export async function postPhotoComment(
+  photoId: string,
+  authorName: string,
+  body: string,
+  gallerySlug?: string
+): Promise<PhotoComment> {
+  const pinToken = gallerySlug ? getGalleryPinToken(gallerySlug) : '';
   const res = await requestJson<{ comment: PhotoComment }>(`/api/photos/${encodeURIComponent(photoId)}/comments`, {
     method: 'POST',
+    headers: pinToken ? { 'X-Gallery-Pin-Token': pinToken } : undefined,
     body: JSON.stringify({ authorName, body }),
   });
   return res.comment;
@@ -329,6 +341,25 @@ export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
 
 export async function fetchAdminNasTelemetry(): Promise<NasTelemetryResponse> {
   return requestJson<NasTelemetryResponse>('/api/admin/nas/telemetry');
+}
+
+export async function updateAdminNasAlertConfig(
+  payload: Partial<NasAlertConfig>
+): Promise<{ alertConfig: NasAlertConfig; emailConfigured: boolean }> {
+  return requestJson('/api/admin/nas/alerts/config', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function sendAdminNasTestAlert(): Promise<{
+  emailStatus: 'sent' | 'not_configured' | 'failed';
+  recipientEmail: string;
+  recentAlerts: NasAlertLogItem[];
+}> {
+  return requestJson('/api/admin/nas/alerts/test', {
+    method: 'POST',
+  });
 }
 
 export async function fetchGalleryViewsAnalytics(
