@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS photos (
   height INTEGER NOT NULL DEFAULT 1067,
   original_size_bytes INTEGER NOT NULL DEFAULT 0,
   preview_size_bytes INTEGER NOT NULL DEFAULT 0,
+  original_bytes INTEGER NOT NULL DEFAULT 0,
+  preview_bytes INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0,
   is_seeded INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),

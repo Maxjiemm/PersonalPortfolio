@@ -2,9 +2,10 @@ import React, { useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2, Plus, RefreshCw, Upload, X } from 'lucide-react';
 import {
   formatBytes,
-  presignGalleryUpload,
+  generateClientHexId,
   registerGalleryPhoto,
-  uploadBlobWithProgress,
+  sanitizeClientFilename,
+  uploadFileToNasProxy,
 } from '../../lib/api';
 import { generateWatermarkedPreview } from '../../lib/watermark';
 import type { WatermarkPreset } from '../../types';
@@ -39,13 +40,19 @@ export function revokeStagedPhotoUrls(items: StagedPhotoItem[]): void {
   }
 }
 
+/**
+ * Processes batch uploads strictly 1 photo at a time (watermarked preview first,
+ * then full-res original) through the server-side NAS upload proxy so the Cloudflare
+ * Worker never hits memory limits on large camera files.
+ */
 export async function runGalleryBatchUpload(options: {
   galleryId: string;
+  gallerySlug: string;
   items: StagedPhotoItem[];
   watermarkPreset: WatermarkPreset;
   onUpdateItem: (id: string, patch: Partial<StagedPhotoItem>) => void;
 }): Promise<{ succeeded: number; failed: number }> {
-  const { galleryId, items, watermarkPreset, onUpdateItem } = options;
+  const { galleryId, gallerySlug, items, watermarkPreset, onUpdateItem } = options;
   const targets = items.filter((item) => item.stage === 'ready' || item.stage === 'error');
   let succeeded = 0;
   let failed = 0;
@@ -55,31 +62,42 @@ export async function runGalleryBatchUpload(options: {
       onUpdateItem(item.id, { stage: 'watermarking', progress: 15, error: undefined });
       const preview = await generateWatermarkedPreview(item.file, watermarkPreset);
 
-      onUpdateItem(item.id, { stage: 'uploading', progress: 35 });
-      const presigned = await presignGalleryUpload(galleryId, item.file.name);
+      const photoId = generateClientHexId(10);
+      const safeOrigName = sanitizeClientFilename(item.file.name);
 
-      await uploadBlobWithProgress(presigned.previewUploadUrl, preview.blob, 'image/webp', (pct) => {
-        onUpdateItem(item.id, { progress: 35 + Math.round(pct * 0.25) });
-      });
-
-      await uploadBlobWithProgress(
-        presigned.originalUploadUrl,
-        item.file,
-        item.file.type || 'image/jpeg',
+      onUpdateItem(item.id, { stage: 'uploading', progress: 30 });
+      const previewRes = await uploadFileToNasProxy(
+        preview.blob,
+        `${gallerySlug}/previews`,
+        `${photoId}.webp`,
         (pct) => {
-          onUpdateItem(item.id, { progress: 60 + Math.round(pct * 0.35) });
+          onUpdateItem(item.id, { progress: 30 + Math.round(pct * 0.25) });
         }
       );
 
+      const originalRes = await uploadFileToNasProxy(
+        item.file,
+        `${gallerySlug}/originals`,
+        `${photoId}-${safeOrigName}`,
+        (pct) => {
+          onUpdateItem(item.id, { progress: 55 + Math.round(pct * 0.4) });
+        }
+      );
+
+      const resolvedOriginalBytes = originalRes.sizeBytes || item.file.size;
+      const resolvedPreviewBytes = previewRes.sizeBytes || preview.blob.size;
+
       await registerGalleryPhoto(galleryId, {
-        photoId: presigned.photoId,
+        photoId,
         originalFilename: item.file.name,
-        previewKey: presigned.previewKey,
-        originalKey: presigned.originalKey,
+        previewKey: previewRes.key,
+        originalKey: originalRes.key,
         width: preview.originalWidth,
         height: preview.originalHeight,
-        originalSizeBytes: item.file.size,
-        previewSizeBytes: preview.blob.size,
+        originalSizeBytes: resolvedOriginalBytes,
+        previewSizeBytes: resolvedPreviewBytes,
+        originalBytes: resolvedOriginalBytes,
+        previewBytes: resolvedPreviewBytes,
       });
 
       onUpdateItem(item.id, { stage: 'done', progress: 100 });

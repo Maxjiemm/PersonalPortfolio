@@ -8,6 +8,7 @@ import type { DeliveryGalleryResponse, DeliveryPhoto } from '../types';
 import { HeroRenderer } from '../components/HeroRenderer';
 import { EditorialImage } from '../components/WatermarkFrame';
 import { LightboxModal, type LightboxPhoto } from '../components/LightboxModal';
+import { NasOfflineBanner, useNasOfflineMonitor } from '../components/NasOfflineBanner';
 import { useToast } from '../components/Toast';
 
 export function DeliveryGalleryPage() {
@@ -22,6 +23,7 @@ export function DeliveryGalleryPage() {
   const [zipping, setZipping] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const { nasOffline, retrying, retryKey, reportImageError, markOffline, handleRetry } = useNasOfflineMonitor();
 
   useEffect(() => {
     let active = true;
@@ -49,7 +51,7 @@ export function DeliveryGalleryPage() {
     () =>
       photos.map((p) => ({
         id: p.id,
-        src: p.originalUrl,
+        src: p.previewUrl || p.originalUrl,
         title: p.originalFilename,
         subtitle: `Full-resolution original · ${formatBytes(p.originalSizeBytes)}`,
       })),
@@ -60,6 +62,10 @@ export function DeliveryGalleryPage() {
     setDownloadingId(photo.id);
     try {
       const res = await fetch(photo.originalUrl);
+      if (res.status === 502 || res.status === 503 || res.status === 504) {
+        markOffline();
+        throw new Error('Gallery Temporarily Offline — Please Check Back Shortly');
+      }
       if (!res.ok) throw new Error('Unable to fetch full-resolution original');
       const blob = await res.blob();
       saveAs(blob, photo.originalFilename);
@@ -79,7 +85,9 @@ export function DeliveryGalleryPage() {
       await downloadDeliveryZip(photos, data.gallery.title, (progress) => setZipProgress(progress));
       showToast('Full-resolution ZIP archive saved', 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to create ZIP archive', 'error');
+      const e = err as Error & { nasOffline?: boolean };
+      if (e.nasOffline) markOffline();
+      showToast(e instanceof Error ? e.message : 'Unable to create ZIP archive', 'error');
     } finally {
       setZipping(false);
       window.setTimeout(() => setZipProgress(null), 2200);
@@ -115,25 +123,41 @@ export function DeliveryGalleryPage() {
 
   return (
     <div className="min-h-[calc(100vh-4rem)] pb-20">
-      {/* Unwatermarked Hero using the same chosen Hero layout */}
-      <HeroRenderer
-        title={data.gallery.title}
-        clientName={data.gallery.clientName}
-        shootDate={data.gallery.shootDate}
-        subtitle={`Final Unwatermarked Delivery · ${photos.length} full-resolution originals`}
-        layout={data.gallery.heroLayout}
-        heroPhotoIds={data.gallery.heroPhotoIds}
-        photos={photos.map((p) => ({
-          id: p.id,
-          src: p.originalUrl,
-          alt: p.originalFilename,
-        }))}
-        showProofWatermark={false}
-        onSelectPhoto={(photoId) => {
-          const idx = photos.findIndex((p) => p.id === photoId);
-          if (idx >= 0) setLightboxIndex(idx);
-        }}
-      />
+      {nasOffline ? (
+        <section className="mx-auto max-w-7xl px-5 pt-12 sm:px-8 sm:pt-16">
+          <div className="mb-8 border-b border-[#E6E0D6] pb-8 dark:border-[#26262A]">
+            <p className="text-xs text-[#6E685F] dark:text-[#9A958C]">
+              {data.gallery.clientName} · {data.gallery.shootDate} · Final Unwatermarked Delivery
+            </p>
+            <h1 className="mt-2 font-serif text-4xl font-normal tracking-tight text-[#181715] sm:text-5xl dark:text-[#F5F3EE]">
+              {data.gallery.title}
+            </h1>
+          </div>
+          <NasOfflineBanner onRetry={handleRetry} retrying={retrying} />
+        </section>
+      ) : (
+        <>
+          {/* Unwatermarked Hero using the same chosen Hero layout */}
+          <HeroRenderer
+            key={`delivery-hero-${retryKey}`}
+            title={data.gallery.title}
+            clientName={data.gallery.clientName}
+            shootDate={data.gallery.shootDate}
+            subtitle={`Final Unwatermarked Delivery · ${photos.length} full-resolution originals`}
+            layout={data.gallery.heroLayout}
+            heroPhotoIds={data.gallery.heroPhotoIds}
+            photos={photos.map((p) => ({
+              id: p.id,
+              src: p.previewUrl || p.originalUrl,
+              alt: p.originalFilename,
+            }))}
+            showProofWatermark={false}
+            onImageError={reportImageError}
+            onSelectPhoto={(photoId) => {
+              const idx = photos.findIndex((p) => p.id === photoId);
+              if (idx >= 0) setLightboxIndex(idx);
+            }}
+          />
 
       {/* Download All Clean Originals (ZIP) Bar */}
       <section className="mx-auto max-w-7xl px-5 pt-8 sm:px-8">
@@ -193,7 +217,7 @@ export function DeliveryGalleryPage() {
             </p>
           </div>
         ) : (
-          <div className="columns-1 gap-5 sm:columns-2 lg:columns-3">
+          <div key={`delivery-grid-${retryKey}`} className="columns-1 gap-5 sm:columns-2 lg:columns-3">
             {photos.map((photo, idx) => (
               <article
                 key={photo.id}
@@ -205,11 +229,12 @@ export function DeliveryGalleryPage() {
                   className="group relative block w-full overflow-hidden rounded-lg text-left focus-visible:outline-2"
                 >
                   <EditorialImage
-                    src={photo.originalUrl}
+                    src={photo.previewUrl || photo.originalUrl}
                     alt={photo.originalFilename}
                     className="w-full"
                     imgClassName="h-auto w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                     showSeededWatermark={false}
+                    onImageError={reportImageError}
                   />
                 </button>
 
@@ -242,6 +267,8 @@ export function DeliveryGalleryPage() {
           </div>
         )}
       </section>
+        </>
+      )}
 
       <LightboxModal
         photos={lightboxPhotos}

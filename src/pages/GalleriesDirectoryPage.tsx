@@ -3,12 +3,14 @@ import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, KeyRound, Lock } from 'lucide-react';
 import { fetchListedGalleries, type ListedGalleryItem } from '../lib/api';
 import { EditorialImage } from '../components/WatermarkFrame';
+import { NasOfflineBanner, useNasOfflineMonitor } from '../components/NasOfflineBanner';
 
 export function GalleriesDirectoryPage() {
   const navigate = useNavigate();
   const [galleries, setGalleries] = useState<ListedGalleryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [slugInput, setSlugInput] = useState('');
+  const { nasOffline, retrying, retryKey, reportImageError, handleRetry } = useNasOfflineMonitor();
 
   useEffect(() => {
     let active = true;
@@ -91,6 +93,11 @@ export function GalleriesDirectoryPage() {
 
         {/* Active Listed Galleries */}
         <div className="pt-12">
+          {nasOffline && (
+            <div className="mb-8">
+              <NasOfflineBanner compact onRetry={handleRetry} retrying={retrying} />
+            </div>
+          )}
           {loading ? (
             <div className="grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
               {Array.from({ length: 3 }).map((_, i) => (
@@ -105,21 +112,24 @@ export function GalleriesDirectoryPage() {
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
+            <div key={`listed-${retryKey}`} className="grid grid-cols-1 gap-8 md:grid-cols-2 lg:grid-cols-3">
               {galleries.map((g) => (
                 <Link
                   key={g.id}
                   to={`/g/${g.slug}`}
                   className="group flex flex-col border border-[#E6E0D6] bg-[#FAF8F5] transition-colors hover:border-[#181715]/40 dark:border-[#26262A] dark:bg-[#111113] dark:hover:border-[#F5F3EE]/35"
                 >
-                  <div className="aspect-[4/3] w-full overflow-hidden">
-                    <EditorialImage
-                      src={g.coverUrl || ''}
-                      alt={g.title}
-                      className="h-full w-full"
-                      imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.025]"
-                    />
-                  </div>
+                  {!nasOffline && (
+                    <div className="aspect-[4/3] w-full overflow-hidden">
+                      <EditorialImage
+                        src={g.coverUrl || ''}
+                        alt={g.title}
+                        className="h-full w-full"
+                        imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.025]"
+                        onImageError={reportImageError}
+                      />
+                    </div>
+                  )}
                   <div className="flex flex-1 flex-col justify-between p-5">
                     <div>
                       <div className="flex items-center justify-between gap-2 text-xs text-[#6E685F] dark:text-[#9A958C]">

@@ -12,6 +12,7 @@ interface EditorialImageProps {
   showSeededWatermark?: boolean;
   watermarkPreset?: WatermarkPreset;
   onImageLoad?: (naturalWidth: number, naturalHeight: number) => void;
+  onImageError?: (src: string) => void;
 }
 
 export function EditorialImage({
@@ -23,6 +24,7 @@ export function EditorialImage({
   showSeededWatermark = false,
   watermarkPreset = 'lower-third',
   onImageLoad,
+  onImageError,
 }: EditorialImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -53,7 +55,10 @@ export function EditorialImage({
             onImageLoad(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight);
           }
         }}
-        onError={() => setFailed(true)}
+        onError={() => {
+          setFailed(true);
+          onImageError?.(src);
+        }}
         draggable={false}
         className={imgClassName}
       />

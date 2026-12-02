@@ -10,10 +10,12 @@ import type {
   DeliveryScope,
   GalleryViewsAnalyticsResponse,
   HeroLayout,
+  NasHealthStatus,
+  NasSyncResponse,
+  NasTelemetryResponse,
+  NasUploadResponse,
   PhotoComment,
   PortfolioItem,
-  PresignPortfolioUploadResponse,
-  PresignUploadResponse,
   ProofingGalleryResponse,
   ReactionType,
   WatermarkPreset,
@@ -100,33 +102,82 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
   return data;
 }
 
-export function uploadBlobWithProgress(
-  uploadUrl: string,
-  blob: Blob,
-  contentType: string,
+export function generateClientHexId(bytes = 10): string {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return Array.from(arr)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function sanitizeClientFilename(raw: string): string {
+  const base = raw.split(/[/\\]/).pop() || 'photo.jpg';
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^\.+/, '').slice(0, 120);
+  return cleaned || 'photo.jpg';
+}
+
+export function uploadFileToNasProxy(
+  file: Blob,
+  folder: string,
+  filename: string,
   onProgress?: (percent: number) => void
-): Promise<void> {
+): Promise<NasUploadResponse> {
   return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('folder', folder);
+    form.append('filename', filename);
+    form.append('file', file, filename);
+
     const xhr = new XMLHttpRequest();
-    xhr.open('PUT', uploadUrl, true);
-    xhr.setRequestHeader('Content-Type', contentType || 'application/octet-stream');
+    xhr.open('POST', '/api/upload', true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (inMemoryAdminToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryAdminToken}`);
+    }
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && onProgress) {
         onProgress(Math.round((evt.loaded / evt.total) * 100));
       }
     };
+
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
+      let parsed: { error?: string; nasOffline?: boolean } & Partial<NasUploadResponse> = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore non-JSON body
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300 && parsed.success && parsed.key) {
         onProgress?.(100);
-        resolve();
+        resolve(parsed as NasUploadResponse);
+      } else if (xhr.status === 502 || xhr.status === 503 || xhr.status === 504 || parsed.nasOffline) {
+        reject(new Error(parsed.error || 'Gallery Temporarily Offline — Buffalo NAS Gateway is unreachable.'));
       } else {
-        reject(new Error(`Upload failed (${xhr.status})`));
+        reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
       }
     };
-    xhr.onerror = () => reject(new Error('Network error during upload'));
-    xhr.send(blob);
+
+    xhr.onerror = () => reject(new Error('Network error while uploading to NAS gateway'));
+    xhr.send(form);
   });
+}
+
+export async function fetchPublicNasHealth(): Promise<NasHealthStatus> {
+  try {
+    return await requestJson<NasHealthStatus>('/api/nas/health');
+  } catch {
+    return {
+      online: false,
+      nasConnected: false,
+      status: 'unreachable',
+      latencyMs: 0,
+      itemsInRoot: null,
+      mode: 'nas',
+    };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -257,6 +308,10 @@ export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
   return requestJson<AdminOverviewResponse>('/api/admin/overview');
 }
 
+export async function fetchAdminNasTelemetry(): Promise<NasTelemetryResponse> {
+  return requestJson<NasTelemetryResponse>('/api/admin/nas/telemetry');
+}
+
 export async function fetchGalleryViewsAnalytics(
   galleryId: string = 'all',
   days: AnalyticsRangeDays = 30
@@ -311,15 +366,26 @@ export async function updateGallery(
   });
 }
 
-export async function deleteGallery(id: string): Promise<void> {
-  await requestJson(`/api/admin/galleries/${encodeURIComponent(id)}`, { method: 'DELETE' });
-}
+export async function deleteGallery(
+  id: string,
+  onProgress?: (remainingPhotos: number) => void
+): Promise<void> {
+  // Delete in small Worker-safe chunks so large shoots never time out NAS file cleanup
+  for (let pass = 0; pass < 200; pass++) {
+    const res = await requestJson<{
+      deleted?: boolean;
+      remainingPhotos?: number;
+      deletedPhotos?: number;
+    }>(`/api/admin/galleries/${encodeURIComponent(id)}?chunk=1`, { method: 'DELETE' });
 
-export async function presignGalleryUpload(galleryId: string, originalFilename: string): Promise<PresignUploadResponse> {
-  return requestJson<PresignUploadResponse>(`/api/admin/galleries/${encodeURIComponent(galleryId)}/presign-upload`, {
-    method: 'POST',
-    body: JSON.stringify({ originalFilename }),
-  });
+    if (typeof res.remainingPhotos === 'number') {
+      onProgress?.(res.remainingPhotos);
+    }
+    if (res.deleted || (res.remainingPhotos ?? 0) <= 0) {
+      return;
+    }
+  }
+  throw new Error('Gallery deletion took too many batches — please try again to finish cleanup.');
 }
 
 export async function registerGalleryPhoto(
@@ -333,11 +399,17 @@ export async function registerGalleryPhoto(
     height: number;
     originalSizeBytes: number;
     previewSizeBytes: number;
+    originalBytes?: number;
+    previewBytes?: number;
   }
 ): Promise<{ id: string }> {
   return requestJson(`/api/admin/galleries/${encodeURIComponent(galleryId)}/photos`, {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      originalBytes: payload.originalBytes ?? payload.originalSizeBytes,
+      previewBytes: payload.previewBytes ?? payload.previewSizeBytes,
+    }),
   });
 }
 
@@ -363,12 +435,8 @@ export async function updateDeliveryLink(
   });
 }
 
-export async function presignPortfolioUpload(): Promise<PresignPortfolioUploadResponse> {
-  return requestJson<PresignPortfolioUploadResponse>('/api/admin/portfolio/presign-upload', { method: 'POST' });
-}
-
-export async function syncPortfolioFromR2(): Promise<{ imported: number; skipped: number; totalFound: number }> {
-  return requestJson<{ imported: number; skipped: number; totalFound: number }>('/api/admin/portfolio/sync-r2', {
+export async function syncPortfolioFromNas(): Promise<NasSyncResponse> {
+  return requestJson<NasSyncResponse>('/api/admin/portfolio/sync-nas', {
     method: 'POST',
   });
 }

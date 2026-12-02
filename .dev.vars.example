@@ -1,10 +1,8 @@
-# Copy this file to .dev.vars for local Cloudflare Wrangler Pages dev (`npx wrangler pages dev`)
+# Copy this file to .dev.vars for local Cloudflare Wrangler dev (`npx wrangler dev` / `npx wrangler pages dev`)
 # Never commit .dev.vars to Git.
 
 ADMIN_PASSWORD="change-this-strong-studio-password"
 JWT_SECRET="replace-with-64-char-random-hex-string"
-R2_ACCOUNT_ID="your-cloudflare-account-id"
-R2_BUCKET_NAME="max-with-a-camera-media"
-R2_PUBLIC_URL="https://pub-xxxxxxxxxxxxxxxx.r2.dev"
-R2_ACCESS_KEY_ID="your-r2-s3-access-key-id"
-R2_SECRET_ACCESS_KEY="your-r2-s3-secret-access-key"
+NAS_GATEWAY_URL="https://nas.maxwithacamera.date"
+NAS_PROJECT_NAME="photo-delivery"
+NAS_API_KEY="your-buffalo-nas-gateway-bearer-token"

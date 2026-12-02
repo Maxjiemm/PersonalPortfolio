@@ -5,23 +5,36 @@ import Database from 'better-sqlite3';
 import dotenv from 'dotenv';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
+import {
+  buildNasPublicUrl,
+  checkNasHealth,
+  deleteFileFromNas,
+  deleteNasFilesInBatches,
+  fetchOriginalFromNas,
+  getNasConfig,
+  listNasFolder,
+  normalizeNasRelativePath,
+  probeNasAndTermuxTelemetry,
+  sanitizeNasFilename,
+  uploadFileToNas,
+  validateNasUploadFolder,
+} from './lib/nasGateway';
 
 dotenv.config();
 
 const PORT = 3000;
-const TEN_GB_BYTES = 10 * 1024 * 1024 * 1024;
 const ADMIN_COOKIE_NAME = 'mwac_admin_session';
+const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
+const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const MEDIA_ROOT = path.resolve(DATA_DIR, 'media');
 const DB_PATH = path.resolve(DATA_DIR, 'local-preview.db');
 
-fs.mkdirSync(path.join(MEDIA_ROOT, 'previews'), { recursive: true });
-fs.mkdirSync(path.join(MEDIA_ROOT, 'originals'), { recursive: true });
 fs.mkdirSync(path.join(MEDIA_ROOT, 'portfolio'), { recursive: true });
 
 // ---------------------------------------------------------------------------
-// SQLite Initialization (Executes exact schema.sql)
+// SQLite Initialization (Executes exact schema.sql + idempotent upgrades)
 // ---------------------------------------------------------------------------
 
 const db = new Database(DB_PATH);
@@ -29,7 +42,6 @@ db.pragma('foreign_keys = ON');
 const schemaSql = fs.readFileSync(path.resolve(process.cwd(), 'schema.sql'), 'utf-8');
 db.exec(schemaSql);
 
-// Idempotent migrations for existing local preview DBs
 const portfolioColumns = db.prepare('PRAGMA table_info(portfolio_items)').all() as Array<{ name: string }>;
 if (!portfolioColumns.some((col) => col.name === 'client_name')) {
   db.exec("ALTER TABLE portfolio_items ADD COLUMN client_name TEXT NOT NULL DEFAULT ''");
@@ -40,6 +52,16 @@ if (!portfolioColumns.some((col) => col.name === 'client_name')) {
 if (!portfolioColumns.some((col) => col.name === 'priority')) {
   db.exec('ALTER TABLE portfolio_items ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
   db.prepare('UPDATE portfolio_items SET priority = 5 WHERE featured = 1 AND priority = 0').run();
+}
+
+const photoColumns = db.prepare('PRAGMA table_info(photos)').all() as Array<{ name: string }>;
+if (!photoColumns.some((col) => col.name === 'original_bytes')) {
+  db.exec('ALTER TABLE photos ADD COLUMN original_bytes INTEGER NOT NULL DEFAULT 0');
+  db.prepare('UPDATE photos SET original_bytes = original_size_bytes WHERE original_bytes = 0 AND original_size_bytes > 0').run();
+}
+if (!photoColumns.some((col) => col.name === 'preview_bytes')) {
+  db.exec('ALTER TABLE photos ADD COLUMN preview_bytes INTEGER NOT NULL DEFAULT 0');
+  db.prepare('UPDATE photos SET preview_bytes = preview_size_bytes WHERE preview_bytes = 0 AND preview_size_bytes > 0').run();
 }
 
 // ---------------------------------------------------------------------------
@@ -65,12 +87,12 @@ function sanitizeSlug(raw: string): string {
 }
 
 function sanitizeFilename(raw: string): string {
-  const base = raw.split(/[/\\]/).pop() || 'photo.jpg';
-  return base.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 140) || 'photo.jpg';
+  return sanitizeNasFilename(raw);
 }
 
 function safeMediaPath(key: string): string | null {
-  const normalized = key.replace(/^\/+/, '');
+  const normalized = normalizeNasRelativePath(key);
+  if (!normalized) return null;
   const resolved = path.resolve(MEDIA_ROOT, normalized);
   if (!resolved.startsWith(MEDIA_ROOT + path.sep)) return null;
   return resolved;
@@ -177,143 +199,30 @@ function verifyCsrf(req: express.Request): boolean {
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Cloudflare R2 S3-Compatible Bridge (Active when R2 secrets are configured)
-// ---------------------------------------------------------------------------
-
-interface R2Config {
-  accountId: string;
-  bucket: string;
-  accessKeyId: string;
-  secretAccessKey: string;
+function getCurrentNasConfig() {
+  return getNasConfig({
+    NAS_GATEWAY_URL: process.env.NAS_GATEWAY_URL,
+    NAS_PROJECT_NAME: process.env.NAS_PROJECT_NAME,
+    NAS_API_KEY: process.env.NAS_API_KEY,
+  });
 }
 
-function getR2Config(): R2Config | null {
-  const accountId = (process.env.R2_ACCOUNT_ID || '').trim();
-  const accessKeyId = (process.env.R2_ACCESS_KEY_ID || '').trim();
-  const secretAccessKey = (process.env.R2_SECRET_ACCESS_KEY || '').trim();
-  const bucket = (process.env.R2_BUCKET_NAME || 'max-with-a-camera-media').trim();
-  if (!accountId || !accessKeyId || !secretAccessKey) return null;
-  if (!/^[a-zA-Z0-9-]+$/.test(accountId)) return null;
-  return { accountId, bucket, accessKeyId, secretAccessKey };
-}
-
-function getSafeR2PublicBase(): string | null {
-  const raw = (process.env.R2_PUBLIC_URL || '').trim().replace(/\/+$/, '');
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:') return null;
-    const host = parsed.hostname.toLowerCase();
-    if (
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '::1' ||
-      host === '169.254.169.254' ||
-      host.startsWith('10.') ||
-      host.startsWith('192.168.') ||
-      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
-    ) {
-      return null;
-    }
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
-  } catch {
-    return null;
+function getPreviewUrl(key: string): string {
+  if (!key) return '';
+  if (key.startsWith('/')) return key;
+  const nasConfig = getCurrentNasConfig();
+  if (nasConfig.configured) {
+    return buildNasPublicUrl(nasConfig, key);
   }
-}
-
-function encodeRfc3986(str: string): string {
-  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-}
-
-let preferredR2Jurisdiction: '' | 'eu' = '';
-
-function getR2Hosts(accountId: string): Array<{ host: string; jurisdiction: '' | 'eu' }> {
-  const globalEntry = { host: `${accountId}.r2.cloudflarestorage.com`, jurisdiction: '' as const };
-  const euEntry = { host: `${accountId}.eu.r2.cloudflarestorage.com`, jurisdiction: 'eu' as const };
-  return preferredR2Jurisdiction === 'eu' ? [euEntry, globalEntry] : [globalEntry, euEntry];
-}
-
-function createR2SignedUrl(
-  cfg: R2Config,
-  method: 'GET' | 'PUT' | 'DELETE',
-  objectKey: string,
-  expiresSeconds = 300,
-  hostOverride?: string
-): string {
-  const host = hostOverride || `${cfg.accountId}.r2.cloudflarestorage.com`;
-  const region = 'auto';
-  const service = 's3';
-
-  const now = new Date();
-  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  const dateStamp = amzDate.slice(0, 8);
-  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-
-  const encodedKey = objectKey
-    .replace(/^\/+/, '')
-    .split('/')
-    .map((seg) => encodeRfc3986(seg))
-    .join('/');
-  const canonicalUri = `/${encodeRfc3986(cfg.bucket)}/${encodedKey}`;
-
-  const queryEntries: Record<string, string> = {
-    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-    'X-Amz-Credential': `${cfg.accessKeyId}/${credentialScope}`,
-    'X-Amz-Date': amzDate,
-    'X-Amz-Expires': String(expiresSeconds),
-    'X-Amz-SignedHeaders': 'host',
-  };
-
-  const canonicalQuery = Object.keys(queryEntries)
-    .sort()
-    .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(queryEntries[k])}`)
-    .join('&');
-
-  const canonicalHeaders = `host:${host}\n`;
-  const canonicalRequest = [method, canonicalUri, canonicalQuery, canonicalHeaders, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
-  const reqHash = crypto.createHash('sha256').update(canonicalRequest).digest('hex');
-  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, reqHash].join('\n');
-
-  const kDate = crypto.createHmac('sha256', `AWS4${cfg.secretAccessKey}`).update(dateStamp).digest();
-  const kRegion = crypto.createHmac('sha256', kDate).update(region).digest();
-  const kService = crypto.createHmac('sha256', kRegion).update(service).digest();
-  const kSigning = crypto.createHmac('sha256', kService).update('aws4_request').digest();
-  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
-
-  return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
-}
-
-async function fetchFromR2(
-  cfg: R2Config,
-  method: 'GET' | 'PUT' | 'DELETE',
-  objectKey: string,
-  init?: RequestInit
-): Promise<{ res: Response; errorCode: string }> {
-  const hosts = getR2Hosts(cfg.accountId);
-  let lastRes: Response | null = null;
-  let lastCode = '';
-
-  for (const entry of hosts) {
-    const signed = createR2SignedUrl(cfg, method, objectKey, 300, entry.host);
-    const res = await fetch(signed, init);
-    if (res.ok) {
-      preferredR2Jurisdiction = entry.jurisdiction;
-      return { res, errorCode: '' };
-    }
-    const errText = await res.text().catch(() => '');
-    const codeMatch = errText.match(/<Code>([A-Za-z0-9]+)<\/Code>/);
-    lastCode = codeMatch ? codeMatch[1] : '';
-    lastRes = res;
-    if (res.status !== 404 || lastCode !== 'NoSuchBucket') {
-      return { res, errorCode: lastCode };
-    }
+  const localFile = safeMediaPath(key);
+  if (localFile && fs.existsSync(localFile)) {
+    const normalized = normalizeNasRelativePath(key);
+    return normalized ? `/api/local-media/${normalized}` : '';
   }
-
-  return { res: lastRes!, errorCode: lastCode };
+  return buildNasPublicUrl(nasConfig, key);
 }
 
-async function deleteMediaKey(key: string): Promise<void> {
+function deleteLocalMediaKey(key: string): void {
   if (!key || key.startsWith('/') || key.includes('..')) return;
   const fp = safeMediaPath(key);
   if (fp && fs.existsSync(fp)) {
@@ -323,13 +232,16 @@ async function deleteMediaKey(key: string): Promise<void> {
       // ignore local cleanup error
     }
   }
-  const r2 = getR2Config();
-  if (r2) {
-    try {
-      await fetchFromR2(r2, 'DELETE', key, { method: 'DELETE' });
-    } catch {
-      // best-effort remote R2 cleanup
-    }
+}
+
+async function deleteMediaKeys(keys: string[]): Promise<void> {
+  const cleanKeys = keys.filter((k) => k && !k.startsWith('/') && !k.includes('..'));
+  for (const k of cleanKeys) {
+    deleteLocalMediaKey(k);
+  }
+  const nasConfig = getCurrentNasConfig();
+  if (nasConfig.configured && cleanKeys.length > 0) {
+    await deleteNasFilesInBatches(nasConfig, cleanKeys, 3);
   }
 }
 
@@ -343,9 +255,77 @@ function safeParseArray(raw: unknown): string[] {
   }
 }
 
-function getPreviewUrl(key: string): string {
-  if (key.startsWith('/')) return key;
-  return `/api/media/${key}`;
+function computeStorageBreakdown() {
+  const photoAgg = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS photo_count,
+         COALESCE(SUM(CASE WHEN original_bytes > 0 THEN original_bytes ELSE original_size_bytes END), 0) AS originals_bytes,
+         COALESCE(SUM(CASE WHEN preview_bytes > 0 THEN preview_bytes ELSE preview_size_bytes END), 0) AS previews_bytes
+       FROM photos`
+    )
+    .get() as { photo_count: number; originals_bytes: number; previews_bytes: number };
+
+  const portfolioAgg = db
+    .prepare('SELECT COUNT(*) AS portfolio_count, COALESCE(SUM(size_bytes), 0) AS portfolio_bytes FROM portfolio_items')
+    .get() as { portfolio_count: number; portfolio_bytes: number };
+
+  const galleryAgg = db.prepare('SELECT COUNT(*) AS gallery_count FROM galleries').get() as { gallery_count: number };
+
+  const originalsBytes = Number(photoAgg?.originals_bytes || 0);
+  const previewsBytes = Number(photoAgg?.previews_bytes || 0);
+  const portfolioBytes = Number(portfolioAgg?.portfolio_bytes || 0);
+
+  return {
+    totalBytes: originalsBytes + previewsBytes + portfolioBytes,
+    originalsBytes,
+    previewsBytes,
+    portfolioBytes,
+    galleryCount: Number(galleryAgg?.gallery_count || 0),
+    photoCount: Number(photoAgg?.photo_count || 0),
+    portfolioCount: Number(portfolioAgg?.portfolio_count || 0),
+  };
+}
+
+async function deleteGalleryWithCleanup(
+  galleryId: string,
+  chunked: boolean
+): Promise<{ ok: true; deleted: boolean; remainingPhotos: number; removedInChunk: number }> {
+  const chunkLimit = chunked ? 12 : 10_000;
+  const photoBatch = db
+    .prepare('SELECT id, preview_key, original_key, is_seeded FROM photos WHERE gallery_id = ? LIMIT ?')
+    .all(galleryId, chunkLimit) as Array<{ id: string; preview_key: string; original_key: string; is_seeded: number }>;
+
+  const keysToDelete: string[] = [];
+  for (const p of photoBatch) {
+    if (!p.is_seeded) {
+      if (p.preview_key && !p.preview_key.startsWith('/')) keysToDelete.push(p.preview_key);
+      if (p.original_key && !p.original_key.startsWith('/')) keysToDelete.push(p.original_key);
+    }
+  }
+
+  if (keysToDelete.length > 0) {
+    await deleteMediaKeys(keysToDelete);
+  }
+
+  if (chunked && photoBatch.length > 0) {
+    const delStmt = db.prepare('DELETE FROM photos WHERE id = ?');
+    const tx = db.transaction((ids: string[]) => {
+      for (const pid of ids) delStmt.run(pid);
+    });
+    tx(photoBatch.map((p) => p.id));
+
+    const remaining = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM photos WHERE gallery_id = ?').get(galleryId) as { cnt: number }
+    ).cnt;
+
+    if (remaining > 0) {
+      return { ok: true, deleted: false, remainingPhotos: remaining, removedInChunk: photoBatch.length };
+    }
+  }
+
+  db.prepare('DELETE FROM galleries WHERE id = ?').run(galleryId);
+  return { ok: true, deleted: true, remainingPhotos: 0, removedInChunk: photoBatch.length };
 }
 
 function getFileSizeOrDefault(relAssetPath: string, fallback: number): number {
@@ -488,8 +468,8 @@ function seedInitialData(): void {
     const insertPhoto = db.prepare(
       `INSERT INTO photos (
         id, gallery_id, original_filename, preview_key, original_key, width, height,
-        original_size_bytes, preview_size_bytes, sort_order, is_seeded
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        original_size_bytes, preview_size_bytes, original_bytes, preview_bytes, sort_order, is_seeded
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
     );
 
     seededAssets.forEach((asset, idx) => {
@@ -505,11 +485,12 @@ function seedInitialData(): void {
         asset.height,
         origSize,
         prevSize,
+        origSize,
+        prevSize,
         idx
       );
     });
 
-    // Seed sample client likes and named comments so the proofing + Lightroom workflow is immediately rich
     const insertReaction = db.prepare(
       `INSERT INTO photo_reactions (id, photo_id, session_id, reaction) VALUES (?, ?, ?, ?)`
     );
@@ -547,211 +528,186 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Raw binary body parser specifically for signed PUT upload routes (forwards to R2 when configured)
-  app.put(
-    '/api/local-upload/:token',
-    express.raw({ type: '*/*', limit: '60mb' }),
+  // Admin Auth Middleware
+  const requireAdmin: express.RequestHandler = (req, res, next) => {
+    if (!verifyCsrf(req)) {
+      res.status(403).json({ error: 'Invalid request origin' });
+      return;
+    }
+    if (!isAdminAuthenticated(req)) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    next();
+  };
+
+  // Protected Upload Proxy (POST /api/upload)
+  // Parses multipart/form-data via Web standard Response.formData(), forwards to NAS when configured,
+  // or falls back to local disk (`data/media`) when NAS_API_KEY is unset locally.
+  app.post(
+    '/api/upload',
+    requireAdmin,
+    express.raw({ type: 'multipart/form-data', limit: '80mb' }),
     async (req, res) => {
-      const decoded = verifyToken(req.params.token);
-      if (!decoded || decoded.purpose !== 'local_upload' || typeof decoded.key !== 'string') {
-        res.status(403).json({ error: 'Invalid or expired upload URL' });
-        return;
-      }
-      const key = decoded.key.replace(/^\/+/, '');
-      if (
-        key.includes('..') ||
-        (!key.startsWith('previews/') && !key.startsWith('originals/') && !key.startsWith('portfolio/'))
-      ) {
-        res.status(400).json({ error: 'Invalid upload destination' });
+      const contentType = String(req.headers['content-type'] || '');
+      if (!contentType.toLowerCase().includes('multipart/form-data')) {
+        res.status(400).json({ error: 'Expected multipart/form-data body' });
         return;
       }
 
-      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
-      const saveLocally = () => {
-        const targetPath = safeMediaPath(key);
-        if (!targetPath) return false;
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-        fs.writeFileSync(targetPath, buf);
-        return true;
-      };
+      try {
+        const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+        const formData = await new Response(rawBuf, {
+          headers: { 'content-type': contentType },
+        }).formData();
 
-      const isProd = process.env.NODE_ENV === 'production';
-      const r2 = getR2Config();
-      if (r2) {
-        try {
-          const contentType = String(req.headers['content-type'] || 'application/octet-stream');
-          const { res: r2Res, errorCode } = await fetchFromR2(r2, 'PUT', key, {
-            method: 'PUT',
-            headers: { 'Content-Type': contentType },
-            body: buf,
-          });
-          if (r2Res.ok) {
-            // Mirror public previews & portfolio frames locally as a fast read cache
-            if (key.startsWith('previews/') || key.startsWith('portfolio/')) {
-              try {
-                saveLocally();
-              } catch {
-                // best-effort local cache
-              }
-            }
-            res.status(200).json({ ok: true, bytes: buf.length, storage: 'r2' });
-            return;
-          }
-          console.error(
-            `[upload] Cloudflare R2 PUT failed (${r2Res.status}${errorCode ? ` ${errorCode}` : ''}). Verify R2_BUCKET_NAME and R2 API token permissions.`
-          );
-          if (isProd) {
-            res.status(502).json({
-              error: `Cloudflare R2 upload failed (${r2Res.status}${errorCode ? ` ${errorCode}` : ''}). Verify R2_BUCKET_NAME and R2 API token permissions.`,
-            });
-            return;
-          }
-          // In local preview, fall back to local disk so uploaded images still display immediately
-          if (!saveLocally()) {
-            res.status(400).json({ error: 'Invalid upload destination' });
-            return;
-          }
-          res.status(200).json({ ok: true, bytes: buf.length, storage: 'local-fallback' });
-          return;
-        } catch {
-          console.error('[upload] Unable to reach Cloudflare R2 storage endpoint.');
-          if (isProd) {
-            res.status(502).json({ error: 'Unable to reach Cloudflare R2 storage endpoint.' });
-            return;
-          }
-          if (!saveLocally()) {
-            res.status(400).json({ error: 'Invalid upload destination' });
-            return;
-          }
-          res.status(200).json({ ok: true, bytes: buf.length, storage: 'local-fallback' });
+        const file = formData.get('file');
+        const rawFolder = String(formData.get('folder') || '').trim();
+        const rawFilename = String(formData.get('filename') || '').trim();
+
+        if (!(file instanceof Blob) || file.size === 0) {
+          res.status(400).json({ error: 'Missing or empty file field' });
           return;
         }
-      }
 
-      if (!saveLocally()) {
-        res.status(400).json({ error: 'Invalid upload destination' });
-        return;
+        const safeFolder = validateNasUploadFolder(rawFolder);
+        if (!safeFolder) {
+          res.status(400).json({ error: 'Invalid upload folder. Allowed: portfolio, <slug>/previews, <slug>/originals' });
+          return;
+        }
+
+        const fallbackName = file instanceof File && file.name ? file.name : 'photo.jpg';
+        const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+        const nasConfig = getCurrentNasConfig();
+
+        if (nasConfig.configured) {
+          try {
+            const uploaded = await uploadFileToNas(nasConfig, {
+              file,
+              folder: safeFolder,
+              filename: safeFilename,
+            });
+            res.json({
+              success: true,
+              filename: uploaded.filename,
+              key: uploaded.relativePath,
+              publicUrl: uploaded.publicUrl,
+              sizeBytes: uploaded.sizeBytes,
+              storage: 'nas',
+            });
+            return;
+          } catch (err) {
+            const e = err as Error & { status?: number; nasOffline?: boolean };
+            if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+              res.status(503).json({
+                error: 'Gallery Temporarily Offline — Buffalo NAS Gateway could not be reached.',
+                nasOffline: true,
+              });
+              return;
+            }
+            res.status(502).json({ error: e.message || 'NAS upload failed' });
+            return;
+          }
+        }
+
+        // Local disk fallback when NAS_API_KEY is not set yet
+        const relativePath = `${safeFolder}/${safeFilename}`;
+        const targetPath = safeMediaPath(relativePath);
+        if (!targetPath) {
+          res.status(400).json({ error: 'Invalid upload destination' });
+          return;
+        }
+        const arrBuf = await file.arrayBuffer();
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        fs.writeFileSync(targetPath, Buffer.from(arrBuf));
+
+        res.json({
+          success: true,
+          filename: safeFilename,
+          key: relativePath,
+          publicUrl: safeFolder.endsWith('/originals') ? '' : `/api/local-media/${relativePath}`,
+          sizeBytes: file.size,
+          storage: 'local',
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to parse multipart upload' });
       }
-      res.status(200).json({ ok: true, bytes: buf.length, storage: 'local' });
     }
   );
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Serve public previews & portfolio images from local cache or Cloudflare R2 (never originals!)
-  app.get('/api/media/*', async (req, res) => {
-    const key = decodeURIComponent(req.path.replace(/^\/api\/media\//, ''));
-    if (key.includes('..') || (!key.startsWith('previews/') && !key.startsWith('portfolio/'))) {
+  // Local disk preview fallback route (used only locally when NAS_API_KEY is unset; never serves /originals/)
+  app.get('/api/local-media/*', (req, res) => {
+    const rawKey = decodeURIComponent(req.path.replace(/^\/api\/local-media\//, ''));
+    const normalized = normalizeNasRelativePath(rawKey);
+    if (!normalized || normalized.split('/').includes('originals')) {
       res.status(403).json({ error: 'Direct access forbidden' });
       return;
     }
-    const targetPath = safeMediaPath(key);
-    if (targetPath && fs.existsSync(targetPath)) {
-      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-      res.sendFile(targetPath);
+    const targetPath = safeMediaPath(normalized);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Media file not found' });
       return;
     }
-
-    const writeLocalCache = (buffer: Buffer) => {
-      if (!targetPath) return;
-      try {
-        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-        fs.writeFileSync(targetPath, buffer);
-      } catch {
-        // best-effort local cache
-      }
-    };
-
-    const r2 = getR2Config();
-    if (r2) {
-      try {
-        const { res: r2Res, errorCode } = await fetchFromR2(r2, 'GET', key);
-        if (r2Res.ok) {
-          const buf = Buffer.from(await r2Res.arrayBuffer());
-          writeLocalCache(buf);
-          res.setHeader('Content-Type', r2Res.headers.get('content-type') || 'image/webp');
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          res.send(buf);
-          return;
-        }
-        console.error(`[media] R2 signed GET returned status ${r2Res.status}${errorCode ? ` (${errorCode})` : ''}`);
-      } catch (err) {
-        console.error('[media] R2 signed GET network error:', err instanceof Error ? err.message : 'unknown');
-      }
-    }
-
-    const publicBase = getSafeR2PublicBase();
-    if (publicBase) {
-      try {
-        const encodedKey = key
-          .split('/')
-          .map((seg) => encodeURIComponent(seg))
-          .join('/');
-        const pubRes = await fetch(`${publicBase}/${encodedKey}`);
-        if (pubRes.ok) {
-          const buf = Buffer.from(await pubRes.arrayBuffer());
-          writeLocalCache(buf);
-          res.setHeader('Content-Type', pubRes.headers.get('content-type') || 'image/webp');
-          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          res.send(buf);
-          return;
-        }
-      } catch {
-        // fall through to 404
-      }
-    }
-
-    res.status(404).json({ error: 'Not found' });
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.sendFile(targetPath);
   });
 
-  // Short-lived signed original download route (serves local assets or streams private R2 originals)
-  app.get('/api/local-original/:token', async (req, res) => {
-    const decoded = verifyToken(req.params.token);
-    if (!decoded || decoded.purpose !== 'local_original' || typeof decoded.key !== 'string') {
-      res.status(403).json({ error: 'Invalid or expired download link' });
+  // Public NAS Gateway Health Probe (for Offline Resilience Banner)
+  app.get('/api/nas/health', async (_req, res) => {
+    const nasConfig = getCurrentNasConfig();
+    const health = await checkNasHealth(nasConfig, 4000);
+    if (!nasConfig.configured) {
+      // Local disk fallback mode: still surface real gateway health without blocking local preview images
+      res.json({
+        online: true,
+        nasConnected: health.nasConnected,
+        gatewayOnline: health.online,
+        status: health.online ? health.status : 'local',
+        latencyMs: health.latencyMs,
+        itemsInRoot: health.itemsInRoot,
+        mode: 'local',
+      });
       return;
     }
-    const filename = sanitizeFilename(String(decoded.filename || 'photo.jpg'));
-    const rawKey = decoded.key;
+    res.json({
+      online: health.online,
+      nasConnected: health.nasConnected,
+      status: health.status,
+      latencyMs: health.latencyMs,
+      itemsInRoot: health.itemsInRoot,
+      mode: 'nas',
+    });
+  });
 
-    let filePath: string | null = null;
-    if (rawKey.startsWith('/src/assets/images/')) {
-      const assetsBase = path.resolve(process.cwd(), 'src', 'assets', 'images');
-      const candidate = path.resolve(process.cwd(), rawKey.replace(/^\/+/, ''));
-      if (candidate.startsWith(assetsBase + path.sep)) {
-        filePath = candidate;
-      }
-    } else {
-      filePath = safeMediaPath(rawKey);
-    }
-
-    if (filePath && fs.existsSync(filePath)) {
-      if (req.query.download === '1') {
-        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-      }
-      res.sendFile(filePath);
+  // Protected Delete Proxy Aliases (DELETE /api/photos/:photoId & DELETE /api/galleries/:slug)
+  app.delete('/api/photos/:photoId', requireAdmin, async (req, res) => {
+    const photoId = req.params.photoId;
+    const photo = db
+      .prepare('SELECT preview_key, original_key, is_seeded FROM photos WHERE id = ?')
+      .get(photoId) as { preview_key: string; original_key: string; is_seeded: number } | undefined;
+    if (!photo) {
+      res.status(404).json({ error: 'Photo not found' });
       return;
     }
-
-    const r2 = getR2Config();
-    if (r2 && !rawKey.startsWith('/') && !rawKey.includes('..') && rawKey.startsWith('originals/')) {
-      try {
-        const { res: r2Res } = await fetchFromR2(r2, 'GET', rawKey);
-        if (r2Res.ok) {
-          const arrBuf = await r2Res.arrayBuffer();
-          res.setHeader('Content-Type', r2Res.headers.get('content-type') || 'application/octet-stream');
-          if (req.query.download === '1') {
-            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-          }
-          res.send(Buffer.from(arrBuf));
-          return;
-        }
-      } catch {
-        // fall through to 404
-      }
+    if (!photo.is_seeded) {
+      await deleteMediaKeys([photo.preview_key, photo.original_key]);
     }
+    db.prepare('DELETE FROM photos WHERE id = ?').run(photoId);
+    res.json({ ok: true });
+  });
 
-    res.status(404).json({ error: 'Original file not found' });
+  app.delete('/api/galleries/:slug', requireAdmin, async (req, res) => {
+    const slug = sanitizeSlug(req.params.slug);
+    const gallery = db.prepare('SELECT id FROM galleries WHERE slug = ?').get(slug) as { id: string } | undefined;
+    if (!gallery) {
+      res.status(404).json({ error: 'Gallery not found' });
+      return;
+    }
+    const chunked = req.query.chunk === '1';
+    const result = await deleteGalleryWithCleanup(gallery.id, chunked);
+    res.json(result);
   });
 
   // Public Portfolio Showcase
@@ -886,7 +842,6 @@ async function startServer() {
       return;
     }
 
-    // Record client view (deduplicated within 10s per session to prevent double-counting)
     const viewerSession = sessionId || 'anonymous';
     const recentView = db
       .prepare(
@@ -1036,7 +991,112 @@ async function startServer() {
     res.status(201).json({ comment: { id, photoId, authorName, body: commentBody, createdAt } });
   });
 
-  // Stage 2: Clean Unwatermarked Delivery
+  // Stage 2: Clean Original Download Proxy (GET /api/deliver/:deliveryToken/photo/:photoId)
+  app.get('/api/deliver/:deliveryToken/photo/:photoId', async (req, res) => {
+    const token = req.params.deliveryToken;
+    const photoId = req.params.photoId;
+    const inlineView = req.query.view === '1';
+
+    const g = db
+      .prepare('SELECT id, slug, delivery_scope FROM galleries WHERE delivery_token = ?')
+      .get(token) as { id: string; slug: string; delivery_scope: string } | undefined;
+    if (!g) {
+      res.status(404).json({ error: 'Delivery link is invalid or has been revoked' });
+      return;
+    }
+
+    const photo = db
+      .prepare('SELECT id, original_filename, original_key, is_seeded FROM photos WHERE id = ? AND gallery_id = ?')
+      .get(photoId, g.id) as { id: string; original_filename: string; original_key: string; is_seeded: number } | undefined;
+    if (!photo) {
+      res.status(404).json({ error: 'Photograph not found in this delivery' });
+      return;
+    }
+
+    const scope = String(g.delivery_scope || 'liked');
+    if (scope === 'liked') {
+      const likedRow = db
+        .prepare("SELECT id FROM photo_reactions WHERE photo_id = ? AND reaction = 'like' LIMIT 1")
+        .get(photo.id);
+      if (!likedRow) {
+        res.status(403).json({ error: 'This photograph is not included in the Liked Photos delivery set' });
+        return;
+      }
+    }
+
+    const safeFilename = sanitizeFilename(photo.original_filename || 'photo.jpg');
+    const rawKey = String(photo.original_key || '');
+
+    // Seeded demo image fallback
+    if (rawKey.startsWith('/src/assets/images/')) {
+      const assetsBase = path.resolve(process.cwd(), 'src', 'assets', 'images');
+      const candidate = path.resolve(process.cwd(), rawKey.replace(/^\/+/, ''));
+      if (candidate.startsWith(assetsBase + path.sep) && fs.existsSync(candidate)) {
+        res.setHeader(
+          'Content-Disposition',
+          `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
+        );
+        res.sendFile(candidate);
+        return;
+      }
+    }
+
+    const normalizedKey = normalizeNasRelativePath(rawKey);
+    if (!normalizedKey) {
+      res.status(400).json({ error: 'Invalid original file path' });
+      return;
+    }
+
+    const nasConfig = getCurrentNasConfig();
+    if (nasConfig.configured) {
+      try {
+        const upstream = await fetchOriginalFromNas(nasConfig, normalizedKey);
+        if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+          res.status(503).json({
+            error: 'Gallery Temporarily Offline — Please Check Back Shortly',
+            nasOffline: true,
+          });
+          return;
+        }
+        if (upstream.ok) {
+          const arrBuf = await upstream.arrayBuffer();
+          res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+          res.setHeader(
+            'Content-Disposition',
+            `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
+          );
+          res.setHeader('Cache-Control', 'private, max-age=300');
+          res.send(Buffer.from(arrBuf));
+          return;
+        }
+        res.status(upstream.status === 404 ? 404 : 502).json({
+          error: upstream.status === 404 ? 'Original file not found on NAS' : 'Unable to stream original file',
+        });
+        return;
+      } catch {
+        res.status(503).json({
+          error: 'Gallery Temporarily Offline — Please Check Back Shortly',
+          nasOffline: true,
+        });
+        return;
+      }
+    }
+
+    // Local disk fallback when NAS_API_KEY is unset
+    const localFile = safeMediaPath(normalizedKey);
+    if (localFile && fs.existsSync(localFile)) {
+      res.setHeader(
+        'Content-Disposition',
+        `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
+      );
+      res.sendFile(localFile);
+      return;
+    }
+
+    res.status(404).json({ error: 'Original file not found' });
+  });
+
+  // Stage 2: Clean Unwatermarked Delivery Manifest
   app.get('/api/deliver/:deliveryToken', (req, res) => {
     const token = req.params.deliveryToken;
     const g = db
@@ -1071,33 +1131,33 @@ async function startServer() {
     const photoQuery =
       scope === 'liked'
         ? `SELECT DISTINCT p.id, p.gallery_id, p.original_filename, p.preview_key, p.original_key,
-                  p.width, p.height, p.original_size_bytes, p.sort_order
+                  p.width, p.height, p.original_size_bytes, p.original_bytes, p.sort_order
            FROM photos p
            INNER JOIN photo_reactions r ON r.photo_id = p.id AND r.reaction = 'like'
            WHERE p.gallery_id = ?
            ORDER BY p.sort_order ASC`
         : `SELECT id, gallery_id, original_filename, preview_key, original_key,
-                  width, height, original_size_bytes, sort_order
+                  width, height, original_size_bytes, original_bytes, sort_order
            FROM photos
            WHERE gallery_id = ?
            ORDER BY sort_order ASC`;
 
     const rows = db.prepare(photoQuery).all(g.id) as Record<string, unknown>[];
+    const encodedToken = encodeURIComponent(token);
     const photos = rows.map((p) => {
-      const signed = signToken(
-        { purpose: 'local_original', key: String(p.original_key), filename: String(p.original_filename) },
-        3600
-      );
-      const originalUrl = `/api/local-original/${signed}`;
+      const pid = String(p.id);
+      const originalUrl = `/api/deliver/${encodedToken}/photo/${encodeURIComponent(pid)}`;
+      const previewUrl = `/api/deliver/${encodedToken}/photo/${encodeURIComponent(pid)}?view=1`;
+      const sizeBytes = Number(p.original_bytes || 0) || Number(p.original_size_bytes || 0);
       return {
-        id: String(p.id),
+        id: pid,
         galleryId: String(p.gallery_id),
         originalFilename: String(p.original_filename),
         originalUrl,
-        previewUrl: originalUrl,
+        previewUrl,
         width: Number(p.width || 1600),
         height: Number(p.height || 1067),
-        originalSizeBytes: Number(p.original_size_bytes || 0),
+        originalSizeBytes: sizeBytes,
         sortOrder: Number(p.sort_order || 0),
       };
     });
@@ -1214,21 +1274,15 @@ async function startServer() {
           text: textLines.join('\n'),
         }),
       });
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        console.warn('[bookings] Resend API returned', response.status, errBody.slice(0, 200));
-        return 'failed';
-      }
+      if (!response.ok) return 'failed';
       return 'sent';
-    } catch (err) {
-      console.warn('[bookings] Failed to dispatch Resend email:', err instanceof Error ? err.message : err);
+    } catch {
       return 'failed';
     }
   }
 
   app.post('/api/bookings', async (req, res) => {
     const body = req.body || {};
-    // Honeypot anti-spam trap: silently succeed without saving or emailing
     if (typeof body.website === 'string' && body.website.trim().length > 0) {
       res.status(201).json({ id: randomHex(8), emailStatus: 'not_configured' });
       return;
@@ -1366,21 +1420,26 @@ async function startServer() {
     res.json({ authenticated: false });
   });
 
-  // Admin Auth Middleware
-  const requireAdmin: express.RequestHandler = (req, res, next) => {
-    if (!verifyCsrf(req)) {
-      res.status(403).json({ error: 'Invalid request origin' });
-      return;
-    }
-    if (!isAdminAuthenticated(req)) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-    next();
-  };
+  // Admin NAS & Termux Phone Telemetry Probe
+  app.get('/api/admin/nas/telemetry', requireAdmin, async (_req, res) => {
+    const nasConfig = getCurrentNasConfig();
+    const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
+    const storage = computeStorageBreakdown();
+
+    res.json({
+      gatewayUrl: nasConfig.gatewayUrl,
+      projectName: nasConfig.projectName,
+      configured: nasConfig.configured,
+      mode: nasConfig.configured ? 'nas' : 'local',
+      health,
+      termux,
+      storage,
+      checkedAt: new Date().toISOString(),
+    });
+  });
 
   // Admin Overview
-  app.get('/api/admin/overview', requireAdmin, (_req, res) => {
+  app.get('/api/admin/overview', requireAdmin, async (_req, res) => {
     const gRows = db
       .prepare(
         `SELECT g.*,
@@ -1389,7 +1448,10 @@ async function startServer() {
            (SELECT COUNT(*) FROM photo_comments c INNER JOIN photos p ON p.id = c.photo_id WHERE p.gallery_id = g.id) AS comment_count,
            (SELECT COUNT(*) FROM gallery_views v WHERE v.gallery_id = g.id) AS view_count,
            (SELECT MAX(v.viewed_at) FROM gallery_views v WHERE v.gallery_id = g.id) AS last_viewed_at,
-           (SELECT COALESCE(SUM(p.original_size_bytes + p.preview_size_bytes), 0) FROM photos p WHERE p.gallery_id = g.id) AS storage_bytes,
+           (SELECT COALESCE(SUM(
+              (CASE WHEN p.original_bytes > 0 THEN p.original_bytes ELSE p.original_size_bytes END) +
+              (CASE WHEN p.preview_bytes > 0 THEN p.preview_bytes ELSE p.preview_size_bytes END)
+            ), 0) FROM photos p WHERE p.gallery_id = g.id) AS storage_bytes,
            (SELECT p.preview_key FROM photos p WHERE p.gallery_id = g.id ORDER BY p.sort_order ASC LIMIT 1) AS cover_key
          FROM galleries g
          ORDER BY g.created_at DESC`
@@ -1400,15 +1462,30 @@ async function startServer() {
       .prepare('SELECT * FROM portfolio_items ORDER BY priority DESC, featured DESC, sort_order ASC, created_at DESC')
       .all() as Record<string, unknown>[];
 
-    const galleryStorage = gRows.reduce((acc, row) => acc + Number(row.storage_bytes || 0), 0);
-    const portfolioStorage = pRows.reduce((acc, row) => acc + Number(row.size_bytes || 0), 0);
     const unreadBookingsRow = db
       .prepare("SELECT COUNT(*) AS count FROM bookings WHERE status = 'new'")
       .get() as { count: number } | undefined;
 
+    const storage = computeStorageBreakdown();
+    const nasConfig = getCurrentNasConfig();
+    const nasHealth = await checkNasHealth(nasConfig, 2500);
+
     res.json({
-      storageUsedBytes: galleryStorage + portfolioStorage,
-      storageQuotaBytes: TEN_GB_BYTES,
+      storageUsedBytes: storage.totalBytes,
+      storageBreakdown: {
+        originalsBytes: storage.originalsBytes,
+        previewsBytes: storage.previewsBytes,
+        portfolioBytes: storage.portfolioBytes,
+      },
+      nas: {
+        gatewayUrl: nasConfig.gatewayUrl,
+        projectName: nasConfig.projectName,
+        configured: nasConfig.configured,
+        online: nasHealth.online,
+        nasConnected: nasHealth.nasConnected,
+        latencyMs: nasHealth.latencyMs,
+        mode: nasConfig.configured ? 'nas' : 'local',
+      },
       unreadBookingsCount: Number(unreadBookingsRow?.count || 0),
       galleries: gRows.map((g) => ({
         id: g.id,
@@ -1454,7 +1531,7 @@ async function startServer() {
     });
   });
 
-  // Admin Gallery Views Analytics (Daily Time-Series for Recharts)
+  // Admin Gallery Views Analytics
   app.get('/api/admin/analytics/views', requireAdmin, (req, res) => {
     const rawDays = Number(req.query.days || 30);
     const days = [7, 14, 30, 90].includes(rawDays) ? rawDays : 30;
@@ -1462,7 +1539,6 @@ async function startServer() {
     const galleryFilterId =
       rawGalleryId !== 'all' && /^[a-zA-Z0-9_-]{1,64}$/.test(rawGalleryId) ? rawGalleryId : 'all';
 
-    // Build continuous daily date buckets (UTC) from today - (days - 1) through today
     const now = new Date();
     const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
     const startDate = new Date(todayUtc);
@@ -1662,7 +1738,9 @@ async function startServer() {
         if (r.reaction === 'dislike') dislikesCount++;
       }
       if (likesCount > 0) likedPhotoCount++;
-      storageBytes += Number(p.original_size_bytes || 0) + Number(p.preview_size_bytes || 0);
+      const origBytes = Number(p.original_bytes || 0) || Number(p.original_size_bytes || 0);
+      const prevBytes = Number(p.preview_bytes || 0) || Number(p.preview_size_bytes || 0);
+      storageBytes += origBytes + prevBytes;
       return {
         id: pid,
         galleryId: String(p.gallery_id),
@@ -1672,8 +1750,8 @@ async function startServer() {
         previewUrl: getPreviewUrl(String(p.preview_key)),
         width: Number(p.width || 1600),
         height: Number(p.height || 1067),
-        originalSizeBytes: Number(p.original_size_bytes || 0),
-        previewSizeBytes: Number(p.preview_size_bytes || 0),
+        originalSizeBytes: origBytes,
+        previewSizeBytes: prevBytes,
         sortOrder: Number(p.sort_order || 0),
         likesCount,
         dislikesCount,
@@ -1770,60 +1848,36 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Delete Gallery + Local/R2 Files
+  // Delete Gallery + Safe Batched NAS/Local Cleanup (supports ?chunk=1)
   app.delete('/api/admin/galleries/:id', requireAdmin, async (req, res) => {
     const id = req.params.id;
-    const photos = db
-      .prepare('SELECT preview_key, original_key, is_seeded FROM photos WHERE gallery_id = ?')
-      .all(id) as { preview_key: string; original_key: string; is_seeded: number }[];
-
-    for (const p of photos) {
-      if (!p.is_seeded) {
-        await Promise.all([deleteMediaKey(p.preview_key), deleteMediaKey(p.original_key)]);
-      }
-    }
-    db.prepare('DELETE FROM galleries WHERE id = ?').run(id);
-    res.json({ ok: true });
-  });
-
-  // Presign Dual Upload URLs (Local signed PUT mirror)
-  app.post('/api/admin/galleries/:id/presign-upload', requireAdmin, (req, res) => {
-    const id = req.params.id;
-    const g = db.prepare('SELECT slug FROM galleries WHERE id = ?').get(id) as { slug: string } | undefined;
-    if (!g) {
+    const exists = db.prepare('SELECT id FROM galleries WHERE id = ?').get(id);
+    if (!exists) {
       res.status(404).json({ error: 'Gallery not found' });
       return;
     }
-
-    const sanitized = sanitizeFilename(String(req.body?.originalFilename || 'photo.jpg'));
-    const photoId = randomHex(10);
-    const previewKey = `previews/${g.slug}/${photoId}.webp`;
-    const originalKey = `originals/${g.slug}/${photoId}-${sanitized}`;
-
-    const previewToken = signToken({ purpose: 'local_upload', key: previewKey }, 900);
-    const originalToken = signToken({ purpose: 'local_upload', key: originalKey }, 900);
-
-    res.json({
-      photoId,
-      previewKey,
-      originalKey,
-      previewUploadUrl: `/api/local-upload/${previewToken}`,
-      originalUploadUrl: `/api/local-upload/${originalToken}`,
-    });
+    const chunked = req.query.chunk === '1';
+    const result = await deleteGalleryWithCleanup(id, chunked);
+    res.json(result);
   });
 
-  // Register Uploaded Photo
+  // Register Uploaded Photo (populates preview_bytes & original_bytes)
   app.post('/api/admin/galleries/:id/photos', requireAdmin, (req, res) => {
     const galleryId = req.params.id;
     const body = req.body || {};
     const photoId = String(body.photoId || randomHex(10));
     const originalFilename = sanitizeFilename(String(body.originalFilename || 'photo.jpg'));
-    const previewKey = String(body.previewKey || '');
-    const originalKey = String(body.originalKey || '');
+    const previewKey = normalizeNasRelativePath(String(body.previewKey || '')) || '';
+    const originalKey = normalizeNasRelativePath(String(body.originalKey || '')) || '';
+    if (!previewKey || !originalKey) {
+      res.status(400).json({ error: 'Valid previewKey and originalKey are required' });
+      return;
+    }
+
     const width = Math.max(1, Number(body.width || 1600));
     const height = Math.max(1, Number(body.height || 1067));
-    const originalSizeBytes = Math.max(0, Number(body.originalSizeBytes || 0));
-    const previewSizeBytes = Math.max(0, Number(body.previewSizeBytes || 0));
+    const originalBytes = Math.max(0, Number(body.originalBytes ?? body.originalSizeBytes ?? 0));
+    const previewBytes = Math.max(0, Number(body.previewBytes ?? body.previewSizeBytes ?? 0));
 
     const maxRow = db
       .prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM photos WHERE gallery_id = ?')
@@ -1832,9 +1886,22 @@ async function startServer() {
 
     db.prepare(
       `INSERT INTO photos (id, gallery_id, original_filename, preview_key, original_key, width, height,
-         original_size_bytes, preview_size_bytes, sort_order, is_seeded, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`
-    ).run(photoId, galleryId, originalFilename, previewKey, originalKey, width, height, originalSizeBytes, previewSizeBytes, nextOrder);
+         original_size_bytes, preview_size_bytes, original_bytes, preview_bytes, sort_order, is_seeded, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`
+    ).run(
+      photoId,
+      galleryId,
+      originalFilename,
+      previewKey,
+      originalKey,
+      width,
+      height,
+      originalBytes,
+      previewBytes,
+      originalBytes,
+      previewBytes,
+      nextOrder
+    );
 
     res.status(201).json({ id: photoId });
   });
@@ -1866,7 +1933,7 @@ async function startServer() {
       return;
     }
     if (!photo.is_seeded) {
-      await Promise.all([deleteMediaKey(photo.preview_key), deleteMediaKey(photo.original_key)]);
+      await deleteMediaKeys([photo.preview_key, photo.original_key]);
     }
     db.prepare('DELETE FROM photos WHERE id = ?').run(photoId);
     res.json({ ok: true });
@@ -1901,24 +1968,45 @@ async function startServer() {
     res.json({ deliveryToken: token, deliveryScope: scope });
   });
 
-  // Portfolio Presign, R2/Media Sync & CRUD
-  app.post('/api/admin/portfolio/sync-r2', requireAdmin, (_req, res) => {
-    const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
-    const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
-    const portfolioDir = path.join(MEDIA_ROOT, 'portfolio');
+  // Import Portfolio Images from Buffalo NAS (or local disk fallback)
+  app.post('/api/admin/portfolio/sync-nas', requireAdmin, async (_req, res) => {
+    const nasConfig = getCurrentNasConfig();
     const discovered: Array<{ key: string; size: number }> = [];
 
-    if (fs.existsSync(portfolioDir)) {
-      for (const entry of fs.readdirSync(portfolioDir, { withFileTypes: true })) {
-        if (!entry.isFile() || !IMAGE_KEY_RE.test(entry.name)) continue;
-        const fullPath = path.join(portfolioDir, entry.name);
-        const stat = fs.statSync(fullPath);
-        discovered.push({ key: `portfolio/${entry.name}`, size: stat.size });
+    if (nasConfig.configured) {
+      try {
+        const entries = await listNasFolder(nasConfig, 'portfolio');
+        for (const entry of entries) {
+          if (entry.isDirectory || !IMAGE_KEY_RE.test(entry.name)) continue;
+          discovered.push({ key: `portfolio/${entry.name}`, size: Math.max(0, Number(entry.size || 0)) });
+        }
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          res.status(503).json({ error: 'Buffalo NAS Gateway is temporarily offline.', nasOffline: true });
+          return;
+        }
+        res.status(502).json({ error: e.message || 'Unable to list NAS portfolio folder' });
+        return;
+      }
+    } else {
+      const portfolioDir = path.join(MEDIA_ROOT, 'portfolio');
+      if (fs.existsSync(portfolioDir)) {
+        for (const entry of fs.readdirSync(portfolioDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !IMAGE_KEY_RE.test(entry.name)) continue;
+          const fullPath = path.join(portfolioDir, entry.name);
+          const stat = fs.statSync(fullPath);
+          discovered.push({ key: `portfolio/${entry.name}`, size: stat.size });
+        }
       }
     }
 
-    const existingRows = db.prepare('SELECT image_key FROM portfolio_items').all() as Array<{ image_key: string }>;
-    const existingKeys = new Set(existingRows.map((r) => String(r.image_key)));
+    const existingRows = db.prepare('SELECT id, image_key, size_bytes FROM portfolio_items').all() as Array<{
+      id: string;
+      image_key: string;
+      size_bytes: number;
+    }>;
+    const existingMap = new Map(existingRows.map((r) => [String(r.image_key), r]));
     const maxRow = db.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM portfolio_items').get() as {
       max_order: number;
     };
@@ -1928,13 +2016,21 @@ async function startServer() {
       `INSERT INTO portfolio_items (id, title, client_name, category, location, year, image_key, width, height, size_bytes, sort_order, priority, featured, is_seeded, created_at)
        VALUES (?, ?, '', '', '', '', ?, 1600, 1200, ?, ?, 0, 0, 0, datetime('now'))`
     );
+    const updateSizeStmt = db.prepare('UPDATE portfolio_items SET size_bytes = ? WHERE id = ?');
 
     let imported = 0;
+    let updatedSizes = 0;
     let skipped = 0;
     const tx = db.transaction(() => {
       for (const obj of discovered) {
-        if (existingKeys.has(obj.key)) {
-          skipped++;
+        const existing = existingMap.get(obj.key);
+        if (existing) {
+          if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
+            updateSizeStmt.run(obj.size, existing.id);
+            updatedSizes++;
+          } else {
+            skipped++;
+          }
           continue;
         }
         const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
@@ -1945,14 +2041,7 @@ async function startServer() {
     });
     tx();
 
-    res.json({ imported, skipped, totalFound: discovered.length });
-  });
-
-  app.post('/api/admin/portfolio/presign-upload', requireAdmin, (_req, res) => {
-    const itemId = randomHex(10);
-    const imageKey = `portfolio/${itemId}.webp`;
-    const token = signToken({ purpose: 'local_upload', key: imageKey }, 900);
-    res.json({ itemId, imageKey, uploadUrl: `/api/local-upload/${token}` });
+    res.json({ imported, updatedSizes, skipped, totalFound: discovered.length });
   });
 
   app.post('/api/admin/portfolio', requireAdmin, (req, res) => {
@@ -1963,7 +2052,12 @@ async function startServer() {
     const category = String(body.category || '').trim().slice(0, 240);
     const location = String(body.location || '').trim().slice(0, 80);
     const year = String(body.year || '').trim().slice(0, 12);
-    const imageKey = String(body.imageKey || '');
+    const imageKey = normalizeNasRelativePath(String(body.imageKey || '')) || '';
+    if (!imageKey) {
+      res.status(400).json({ error: 'Valid imageKey is required' });
+      return;
+    }
+
     const width = Math.max(1, Number(body.width || 1600));
     const height = Math.max(1, Number(body.height || 1200));
     const sizeBytes = Math.max(0, Number(body.sizeBytes || 0));
@@ -2031,7 +2125,11 @@ async function startServer() {
       return;
     }
     if (!item.is_seeded && item.image_key && !item.image_key.startsWith('/')) {
-      await deleteMediaKey(item.image_key);
+      deleteLocalMediaKey(item.image_key);
+      const nasConfig = getCurrentNasConfig();
+      if (nasConfig.configured) {
+        await deleteFileFromNas(nasConfig, item.image_key);
+      }
     }
     db.prepare('DELETE FROM portfolio_items WHERE id = ?').run(id);
     res.json({ ok: true });

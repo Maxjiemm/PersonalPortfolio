@@ -19,6 +19,7 @@ interface HeroRendererProps {
   showProofWatermark?: boolean;
   watermarkPreset?: WatermarkPreset;
   onSelectPhoto?: (photoId: string) => void;
+  onImageError?: (src: string) => void;
 }
 
 function formatEditorialDate(dateStr: string): string {
@@ -39,6 +40,7 @@ export function HeroRenderer({
   showProofWatermark = false,
   watermarkPreset = 'lower-third',
   onSelectPhoto,
+  onImageError,
 }: HeroRendererProps) {
   const neededCount = layout === 'single' ? 1 : layout === 'split' ? 2 : layout === 'triptych' ? 3 : 4;
 
@@ -104,6 +106,7 @@ export function HeroRenderer({
             imgClassName="h-full w-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.015]"
             showSeededWatermark={showProofWatermark && Boolean(hero.isSeeded)}
             watermarkPreset={watermarkPreset}
+            onImageError={onImageError}
           />
           <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/30 to-transparent" />
           <div className="absolute inset-x-0 bottom-0 mx-auto max-w-7xl px-5 pb-10 sm:px-8 sm:pb-14">
@@ -151,6 +154,7 @@ export function HeroRenderer({
                 imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                 showSeededWatermark={showProofWatermark && Boolean(left.isSeeded)}
                 watermarkPreset={watermarkPreset}
+                onImageError={onImageError}
               />
             </button>
             <button
@@ -166,6 +170,7 @@ export function HeroRenderer({
                 imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                 showSeededWatermark={showProofWatermark && Boolean(right.isSeeded)}
                 watermarkPreset={watermarkPreset}
+                onImageError={onImageError}
               />
             </button>
           </div>
@@ -244,6 +249,7 @@ export function HeroRenderer({
               imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
               showSeededWatermark={showProofWatermark && Boolean(main.isSeeded)}
               watermarkPreset={watermarkPreset}
+              onImageError={onImageError}
             />
           </button>
 
@@ -261,6 +267,7 @@ export function HeroRenderer({
                 imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                 showSeededWatermark={showProofWatermark && Boolean(topRight.isSeeded)}
                 watermarkPreset={watermarkPreset}
+                onImageError={onImageError}
               />
             </button>
             <button
@@ -276,6 +283,7 @@ export function HeroRenderer({
                 imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                 showSeededWatermark={showProofWatermark && Boolean(bottomRight.isSeeded)}
                 watermarkPreset={watermarkPreset}
+                onImageError={onImageError}
               />
             </button>
           </div>
@@ -331,6 +339,7 @@ export function HeroRenderer({
               imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.025]"
               showSeededWatermark={showProofWatermark && Boolean(item.isSeeded)}
               watermarkPreset={watermarkPreset}
+              onImageError={onImageError}
             />
           </button>
         ))}

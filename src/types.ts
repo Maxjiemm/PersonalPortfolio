@@ -127,9 +127,109 @@ export interface AdminAuthStatus {
   envPasswordConfigured: boolean;
 }
 
+export interface NasHealthStatus {
+  online: boolean;
+  nasConnected: boolean;
+  status: string;
+  latencyMs: number;
+  itemsInRoot: number | null;
+  mode: 'nas' | 'local';
+  httpStatus?: number | null;
+  error?: string;
+}
+
+export interface NasOverviewStatus {
+  gatewayUrl: string;
+  projectName: string;
+  configured: boolean;
+  online: boolean;
+  nasConnected: boolean;
+  latencyMs: number;
+  mode: 'nas' | 'local';
+}
+
+export interface StorageBreakdown {
+  totalBytes?: number;
+  originalsBytes: number;
+  previewsBytes: number;
+  portfolioBytes: number;
+  galleryCount?: number;
+  photoCount?: number;
+  portfolioCount?: number;
+}
+
+export interface TermuxThermalSensor {
+  label: string;
+  celsius: number;
+}
+
+export interface TermuxSystemMetrics {
+  available: boolean;
+  source: '/api/system' | '/health' | 'unavailable';
+  hostname?: string | null;
+  platform?: string | null;
+  arch?: string | null;
+  nodeVersion?: string | null;
+  uptimeSeconds?: number | null;
+  processUptimeSeconds?: number | null;
+  cpuCores?: number | null;
+  cpuModel?: string | null;
+  cpuUsagePercent?: number | null;
+  loadAvg?: [number, number, number] | null;
+  memory?: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+  } | null;
+  battery?: {
+    percentage: number | null;
+    status: string | null;
+    plugged: string | null;
+    health: string | null;
+    temperatureC: number | null;
+  } | null;
+  temperatures: TermuxThermalSensor[];
+  disk?: {
+    totalBytes: number;
+    usedBytes: number;
+    freeBytes: number;
+    usedPercent: number;
+    mount?: string | null;
+  } | null;
+}
+
+export interface NasTelemetryResponse {
+  gatewayUrl: string;
+  projectName: string;
+  configured: boolean;
+  mode: 'nas' | 'local';
+  health: NasHealthStatus;
+  termux: TermuxSystemMetrics;
+  storage: Required<StorageBreakdown>;
+  checkedAt: string;
+}
+
+export interface NasUploadResponse {
+  success: boolean;
+  filename: string;
+  key: string;
+  publicUrl: string;
+  sizeBytes: number;
+  storage?: 'nas' | 'local';
+}
+
+export interface NasSyncResponse {
+  imported: number;
+  updatedSizes?: number;
+  skipped: number;
+  totalFound: number;
+}
+
 export interface AdminOverviewResponse {
   storageUsedBytes: number;
-  storageQuotaBytes: number;
+  storageBreakdown?: StorageBreakdown;
+  nas?: NasOverviewStatus;
   unreadBookingsCount?: number;
   galleries: GallerySummary[];
   portfolio: PortfolioItem[];
@@ -138,20 +238,6 @@ export interface AdminOverviewResponse {
 export interface AdminGalleryDetailResponse {
   gallery: GallerySummary;
   photos: AdminPhoto[];
-}
-
-export interface PresignUploadResponse {
-  photoId: string;
-  previewKey: string;
-  originalKey: string;
-  previewUploadUrl: string;
-  originalUploadUrl: string;
-}
-
-export interface PresignPortfolioUploadResponse {
-  itemId: string;
-  imageKey: string;
-  uploadUrl: string;
 }
 
 export type AnalyticsRangeDays = 7 | 14 | 30 | 90;

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   FolderOpen,
   HardDrive,
   Images,
@@ -43,6 +44,7 @@ import {
   type StagedPhotoItem,
 } from '../components/admin/BatchPhotoQueue';
 import { GalleryAnalyticsView } from '../components/admin/GalleryAnalyticsView';
+import { NasTelemetryModal } from '../components/admin/NasTelemetryModal';
 import { PortfolioManager } from '../components/admin/PortfolioManager';
 import { useToast } from '../components/Toast';
 
@@ -90,6 +92,10 @@ export function AdminDashboardPage() {
   const [createStagedPhotos, setCreateStagedPhotos] = useState<StagedPhotoItem[]>([]);
   const createStagedPhotosRef = useRef<StagedPhotoItem[]>([]);
   const [createdPendingGalleryId, setCreatedPendingGalleryId] = useState<string | null>(null);
+  const [createdPendingGallerySlug, setCreatedPendingGallerySlug] = useState<string | null>(null);
+
+  // Buffalo NAS & Termux Phone Telemetry Modal State
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
 
   // Delete Gallery Confirmation Modal State (for sidebar quick-delete)
   const [deleteTarget, setDeleteTarget] = useState<GallerySummary | null>(null);
@@ -208,6 +214,7 @@ export function AdminDashboardPage() {
     setNewSlug('');
     setNewPin('');
     setCreatedPendingGalleryId(null);
+    setCreatedPendingGallerySlug(null);
     setCreateStagedPhotos((prev) => {
       revokeStagedPhotoUrls(prev);
       return [];
@@ -250,7 +257,7 @@ export function AdminDashboardPage() {
     setCreateOpen(true);
   };
 
-  const uploadCreateModalQueue = async (galleryId: string) => {
+  const uploadCreateModalQueue = async (galleryId: string, gallerySlug: string) => {
     const snapshot = createStagedPhotosRef.current;
     const pending = snapshot.filter((i) => i.stage === 'ready' || i.stage === 'error');
     if (pending.length === 0) {
@@ -261,6 +268,7 @@ export function AdminDashboardPage() {
 
     const { succeeded, failed } = await runGalleryBatchUpload({
       galleryId,
+      gallerySlug,
       items: snapshot,
       watermarkPreset: newWatermarkPreset,
       onUpdateItem: (id, patch) => {
@@ -290,7 +298,8 @@ export function AdminDashboardPage() {
     setCreating(true);
     try {
       let targetGalleryId = createdPendingGalleryId;
-      if (!targetGalleryId) {
+      let targetGallerySlug = createdPendingGallerySlug;
+      if (!targetGalleryId || !targetGallerySlug) {
         const autoSlug =
           newSlug.trim() ||
           newTitle
@@ -309,11 +318,13 @@ export function AdminDashboardPage() {
           watermarkPreset: newWatermarkPreset,
         });
         targetGalleryId = created.id;
+        targetGallerySlug = created.slug;
         setCreatedPendingGalleryId(created.id);
+        setCreatedPendingGallerySlug(created.slug);
       }
 
       if (createStagedPhotosRef.current.length > 0) {
-        await uploadCreateModalQueue(targetGalleryId);
+        await uploadCreateModalQueue(targetGalleryId, targetGallerySlug);
       } else {
         resetCreateModal();
         showToast('Client gallery created', 'success');
@@ -327,10 +338,10 @@ export function AdminDashboardPage() {
   };
 
   const handleRetryCreateUploads = async () => {
-    if (!createdPendingGalleryId || creating) return;
+    if (!createdPendingGalleryId || !createdPendingGallerySlug || creating) return;
     setCreating(true);
     try {
-      await uploadCreateModalQueue(createdPendingGalleryId);
+      await uploadCreateModalQueue(createdPendingGalleryId, createdPendingGallerySlug);
     } finally {
       setCreating(false);
     }
@@ -447,12 +458,13 @@ export function AdminDashboardPage() {
   }
 
   const usedBytes = overview?.storageUsedBytes || 0;
-  const quotaBytes = overview?.storageQuotaBytes || 10 * 1024 * 1024 * 1024;
-  const usagePct = Math.min(100, Math.max(0.5, (usedBytes / quotaBytes) * 100));
+  const nasStatus = overview?.nas;
+  const nasOnline = Boolean(nasStatus?.online && nasStatus?.nasConnected);
+  const nasLocalMode = nasStatus?.mode === 'local';
 
   return (
     <div className="min-h-[calc(100vh-4rem)] pb-20">
-      {/* Admin Studio Workspace Header with 10 GB R2 Storage Usage Indicator */}
+      {/* Admin Studio Workspace Header with Live Buffalo NAS & Termux Telemetry Trigger */}
       <section className="border-b border-[#E6E0D6] bg-[#F3EFE9]/50 dark:border-[#26262A] dark:bg-[#111113]">
         <div className="mx-auto flex max-w-7xl flex-col justify-between gap-6 px-5 py-7 sm:px-8 lg:flex-row lg:items-center">
           <div>
@@ -462,25 +474,41 @@ export function AdminDashboardPage() {
             </h1>
           </div>
 
-          <div className="flex flex-wrap items-center gap-5">
-            {/* Storage Usage Indicator (10 GB R2 Free Tier) */}
-            <div className="min-w-[230px] border border-[#E6E0D6] bg-[#FAF8F5] px-4 py-2.5 dark:border-[#26262A] dark:bg-[#141416]">
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-[#6E685F] dark:text-[#9A958C]">
-                  <HardDrive className="h-3.5 w-3.5" />
-                  <span>R2 Free Tier</span>
+          <div className="flex flex-wrap items-center gap-4">
+            {/* Clickable Buffalo NAS Live Connection & Tracked Storage Button -> Opens Termux Phone Telemetry */}
+            <button
+              type="button"
+              onClick={() => setTelemetryOpen(true)}
+              title="Inspect Buffalo NAS connection & Termux phone hardware telemetry"
+              className="group min-w-[250px] border border-[#DCD5CA] bg-[#FAF8F5] px-4 py-2.5 text-left transition-colors hover:border-[#181715] dark:border-[#26262A] dark:bg-[#141416] dark:hover:border-[#F5F3EE]/60"
+            >
+              <div className="flex items-center justify-between gap-4 text-xs">
+                <span className="inline-flex items-center gap-2 font-medium text-[#181715] dark:text-[#F5F3EE]">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      nasLocalMode
+                        ? 'bg-amber-500'
+                        : nasOnline
+                          ? 'bg-[#15803D] dark:bg-[#34D399]'
+                          : 'bg-[#9F4A54]'
+                    }`}
+                  />
+                  <HardDrive className="h-3.5 w-3.5 text-[#6E685F] dark:text-[#9A958C]" />
+                  <span>
+                    {nasLocalMode ? 'Local Disk Fallback' : nasOnline ? 'Buffalo NAS · Online' : 'Buffalo NAS · Offline'}
+                  </span>
                 </span>
-                <span className="font-mono font-medium tabular-nums text-[#181715] dark:text-[#F5F3EE]">
-                  {formatBytes(usedBytes)} / 10 GB
+                <Activity className="h-3.5 w-3.5 text-[#6E685F] transition-colors group-hover:text-[#181715] dark:text-[#9A958C] dark:group-hover:text-[#F5F3EE]" />
+              </div>
+              <div className="mt-1.5 flex items-center justify-between gap-3 font-mono text-[11px] tabular-nums text-[#6E685F] dark:text-[#9A958C]">
+                <span>Stored: {formatBytes(usedBytes)}</span>
+                <span>
+                  {nasStatus && nasStatus.latencyMs > 0 && !nasLocalMode
+                    ? `${nasStatus.latencyMs} ms · Phone Stats`
+                    : 'Phone Telemetry →'}
                 </span>
               </div>
-              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#E6E0D6] dark:bg-[#26262A]">
-                <div
-                  className="h-full bg-[#181715] transition-all dark:bg-[#F5F3EE]"
-                  style={{ width: `${usagePct}%` }}
-                />
-              </div>
-            </div>
+            </button>
 
             <button
               type="button"
@@ -957,7 +985,7 @@ export function AdminDashboardPage() {
                   Permanently removes <strong className="text-[#181715] dark:text-[#F5F3EE]">{deleteTarget.title}</strong>
                   {deleteTarget.clientName ? ` (${deleteTarget.clientName})` : ''} along with all{' '}
                   {deleteTarget.photoCount} {deleteTarget.photoCount === 1 ? 'photo' : 'photos'}, client likes,
-                  comments, and stored R2 files. This cannot be undone.
+                  comments, and stored Buffalo NAS files. This cannot be undone.
                 </p>
               </div>
               <button
@@ -997,6 +1025,9 @@ export function AdminDashboardPage() {
           </div>
         </div>
       )}
+
+      {/* Buffalo NAS & Termux Phone Hardware Telemetry Modal */}
+      <NasTelemetryModal open={telemetryOpen} onClose={() => setTelemetryOpen(false)} />
     </div>
   );
 }

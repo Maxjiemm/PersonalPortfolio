@@ -38,6 +38,13 @@ export async function downloadDeliveryZip(
 
     const response = await fetch(photo.originalUrl);
     if (!response.ok) {
+      if (response.status === 502 || response.status === 503 || response.status === 504) {
+        const offlineErr = new Error(
+          'Gallery Temporarily Offline — Please Check Back Shortly'
+        ) as Error & { nasOffline?: boolean };
+        offlineErr.nasOffline = true;
+        throw offlineErr;
+      }
       throw new Error(`Failed to fetch ${photo.originalFilename}`);
     }
     const blob = await response.blob();

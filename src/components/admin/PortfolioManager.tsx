@@ -3,10 +3,10 @@ import { Check, CheckSquare, CloudDownload, Loader2, Pencil, Search, Square, Sta
 import {
   createPortfolioItem,
   deletePortfolioItem,
-  presignPortfolioUpload,
-  syncPortfolioFromR2,
+  generateClientHexId,
+  syncPortfolioFromNas,
   updatePortfolioItem,
-  uploadBlobWithProgress,
+  uploadFileToNasProxy,
 } from '../../lib/api';
 import {
   formatCategories,
@@ -70,7 +70,7 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
   const [windowDragActive, setWindowDragActive] = useState(false);
   const [uploadQueue, setUploadQueue] = useState<PortfolioUploadQueueItem[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [syncingR2, setSyncingR2] = useState(false);
+  const [syncingNas, setSyncingNas] = useState(false);
   const [pendingPriorities, setPendingPriorities] = useState<Record<string, number>>({});
   const [savingPriorityIds, setSavingPriorityIds] = useState<Record<string, boolean>>({});
   const [portfolioSearch, setPortfolioSearch] = useState('');
@@ -242,21 +242,20 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
             const processed = await processPortfolioImage(file);
 
             updateQueueItem(qItem.id, { stage: 'uploading', progress: 40 });
-            const presigned = await presignPortfolioUpload();
-
-            await uploadBlobWithProgress(presigned.uploadUrl, processed.blob, 'image/webp', (pct) => {
+            const itemId = generateClientHexId(10);
+            const uploaded = await uploadFileToNasProxy(processed.blob, 'portfolio', `${itemId}.webp`, (pct) => {
               updateQueueItem(qItem.id, { progress: 40 + Math.round(pct * 0.5) });
             });
 
             await createPortfolioItem({
-              itemId: presigned.itemId,
+              itemId,
               clientName: batchClient,
               location: batchLocation,
               category: batchCategory,
-              imageKey: presigned.imageKey,
+              imageKey: uploaded.key,
               width: processed.width,
               height: processed.height,
-              sizeBytes: processed.blob.size,
+              sizeBytes: uploaded.sizeBytes || processed.blob.size,
               priority: batchPriority,
               featured: batchPriority >= 5,
             });
@@ -498,32 +497,41 @@ export function PortfolioManager({ items, onRefresh }: PortfolioManagerProps) {
 
           <button
             type="button"
-            disabled={syncingR2 || uploading}
+            disabled={syncingNas || uploading}
             onClick={async () => {
-              setSyncingR2(true);
+              setSyncingNas(true);
               try {
-                const res = await syncPortfolioFromR2();
+                const res = await syncPortfolioFromNas();
+                const sizeUpdates = res.updatedSizes ?? 0;
                 if (res.imported > 0) {
                   showToast(
-                    `Imported ${res.imported} ${res.imported === 1 ? 'photo' : 'photos'} from R2 bucket`,
+                    `Imported ${res.imported} ${res.imported === 1 ? 'photo' : 'photos'} from Buffalo NAS${
+                      sizeUpdates > 0 ? ` (${sizeUpdates} sizes updated)` : ''
+                    }`,
+                    'success'
+                  );
+                  await onRefresh();
+                } else if (sizeUpdates > 0) {
+                  showToast(
+                    `Synced file sizes for ${sizeUpdates} existing NAS portfolio ${sizeUpdates === 1 ? 'photo' : 'photos'}`,
                     'success'
                   );
                   await onRefresh();
                 } else if (res.totalFound > 0) {
-                  showToast(`All ${res.totalFound} R2 portfolio photos are already synced`, 'default');
+                  showToast(`All ${res.totalFound} NAS portfolio photos are already synced`, 'default');
                 } else {
-                  showToast('No portfolio images found in R2 bucket', 'default');
+                  showToast('No portfolio images found in the NAS portfolio folder', 'default');
                 }
               } catch (err) {
-                showToast(err instanceof Error ? err.message : 'Unable to import from R2', 'error');
+                showToast(err instanceof Error ? err.message : 'Unable to import from NAS', 'error');
               } finally {
-                setSyncingR2(false);
+                setSyncingNas(false);
               }
             }}
             className="inline-flex h-9 shrink-0 items-center gap-2 self-start rounded-lg border border-[#DCD5CA] px-3.5 text-xs font-medium text-[#181715] whitespace-nowrap transition-colors hover:bg-[#EFEAE2] disabled:opacity-45 dark:border-[#2C2C32] dark:text-[#F5F3EE] dark:hover:bg-[#1E1E22]"
           >
-            {syncingR2 ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CloudDownload className="h-3.5 w-3.5" />}
-            <span>{syncingR2 ? 'Importing from R2…' : 'Import from R2'}</span>
+            {syncingNas ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CloudDownload className="h-3.5 w-3.5" />}
+            <span>{syncingNas ? 'Importing from NAS…' : 'Import from NAS'}</span>
           </button>
         </div>
 

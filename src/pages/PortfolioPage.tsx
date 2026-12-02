@@ -6,6 +6,7 @@ import { hasCategory, mergeUniqueCategories } from '../lib/categories';
 import type { PortfolioItem } from '../types';
 import { EditorialImage } from '../components/WatermarkFrame';
 import { LightboxModal, type LightboxPhoto } from '../components/LightboxModal';
+import { NasOfflineBanner, useNasOfflineMonitor } from '../components/NasOfflineBanner';
 
 const GALLERY_GAP = 6;
 
@@ -181,6 +182,7 @@ export function PortfolioPage() {
   const [containerWidth, setContainerWidth] = useState<number>(0);
   const [ratioOverrides, setRatioOverrides] = useState<Record<string, number>>({});
   const galleryRef = useRef<HTMLDivElement | null>(null);
+  const { nasOffline, retrying, retryKey, reportImageError, handleRetry } = useNasOfflineMonitor();
 
   useEffect(() => {
     let active = true;
@@ -319,7 +321,9 @@ export function PortfolioPage() {
         )}
 
         <div ref={galleryRef} className="w-full">
-          {loading ? (
+          {nasOffline && items.some((i) => !i.isSeeded) ? (
+            <NasOfflineBanner onRetry={handleRetry} retrying={retrying} />
+          ) : loading ? (
             <div className="space-y-1.5">
               <div className="flex gap-1.5">
                 <div className="h-64 flex-[1.5] animate-pulse bg-[#EFEAE2] dark:bg-[#141416]" />
@@ -349,7 +353,7 @@ export function PortfolioPage() {
             </div>
           ) : (
             /* Dynamic Justified Row Gallery */
-            <div className="w-full">
+            <div key={`portfolio-rows-${retryKey}`} className="w-full">
               {justifiedRows.map((row, rowIdx) => (
                 <div
                   key={row.boxes.map((b) => b.item.id).join('_')}
@@ -383,6 +387,7 @@ export function PortfolioPage() {
                           onImageLoad={(natW, natH) =>
                             handleImageNaturalSize(item.id, item.width, item.height, natW, natH)
                           }
+                          onImageError={reportImageError}
                         />
                       </button>
                       <figcaption>

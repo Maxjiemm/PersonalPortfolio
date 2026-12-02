@@ -15,6 +15,7 @@ import { HeroRenderer } from '../components/HeroRenderer';
 import { EditorialImage } from '../components/WatermarkFrame';
 import { CommentDrawer } from '../components/CommentDrawer';
 import { LightboxModal, type LightboxPhoto } from '../components/LightboxModal';
+import { NasOfflineBanner, useNasOfflineMonitor } from '../components/NasOfflineBanner';
 import { useToast } from '../components/Toast';
 
 type FilterTab = 'all' | 'liked' | 'disliked' | 'commented';
@@ -35,6 +36,7 @@ export function ProofingGalleryPage() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [drawerPhotoId, setDrawerPhotoId] = useState<string | null>(null);
   const [clientNameBanner, setClientNameBanner] = useState(() => getSavedClientName());
+  const { nasOffline, retrying, retryKey, reportImageError, handleRetry } = useNasOfflineMonitor();
 
   const loadGallery = useCallback(async () => {
     setLoading(true);
@@ -273,30 +275,49 @@ export function ProofingGalleryPage() {
     );
   }
 
+  const hasNasPhotos = photos.some((p) => !p.isSeeded);
+  const showOfflineState = nasOffline && hasNasPhotos;
+
   return (
     <div className="min-h-[calc(100vh-4rem)] pb-20">
-      {/* Configurable 4-Layout Hero Section */}
-      <HeroRenderer
-        title={data.gallery.title}
-        clientName={data.gallery.clientName}
-        shootDate={data.gallery.shootDate}
-        subtitle={`${photos.length} watermarked proofs`}
-        layout={data.gallery.heroLayout}
-        heroPhotoIds={data.gallery.heroPhotoIds}
-        photos={photos.map((p) => ({
-          id: p.id,
-          src: p.previewUrl,
-          alt: p.originalFilename,
-          isSeeded: p.isSeeded,
-        }))}
-        showProofWatermark={true}
-        watermarkPreset={data.gallery.watermarkPreset}
-        onSelectPhoto={(photoId) => {
-          setFilter('all');
-          const idx = photos.findIndex((p) => p.id === photoId);
-          if (idx >= 0) setLightboxIndex(idx);
-        }}
-      />
+      {showOfflineState ? (
+        <section className="mx-auto max-w-7xl px-5 pt-12 sm:px-8 sm:pt-16">
+          <div className="mb-8 border-b border-[#E6E0D6] pb-8 dark:border-[#26262A]">
+            <p className="text-xs text-[#6E685F] dark:text-[#9A958C]">
+              {data.gallery.clientName} · {data.gallery.shootDate}
+            </p>
+            <h1 className="mt-2 font-serif text-4xl font-normal tracking-tight text-[#181715] sm:text-5xl dark:text-[#F5F3EE]">
+              {data.gallery.title}
+            </h1>
+          </div>
+          <NasOfflineBanner onRetry={handleRetry} retrying={retrying} />
+        </section>
+      ) : (
+        <>
+          {/* Configurable 4-Layout Hero Section */}
+          <HeroRenderer
+            key={`hero-${retryKey}`}
+            title={data.gallery.title}
+            clientName={data.gallery.clientName}
+            shootDate={data.gallery.shootDate}
+            subtitle={`${photos.length} watermarked proofs`}
+            layout={data.gallery.heroLayout}
+            heroPhotoIds={data.gallery.heroPhotoIds}
+            photos={photos.map((p) => ({
+              id: p.id,
+              src: p.previewUrl,
+              alt: p.originalFilename,
+              isSeeded: p.isSeeded,
+            }))}
+            showProofWatermark={true}
+            watermarkPreset={data.gallery.watermarkPreset}
+            onImageError={reportImageError}
+            onSelectPhoto={(photoId) => {
+              setFilter('all');
+              const idx = photos.findIndex((p) => p.id === photoId);
+              if (idx >= 0) setLightboxIndex(idx);
+            }}
+          />
 
       {/* Proofing Filter & Selection Toolbar */}
       <section className="mx-auto max-w-7xl px-5 pt-8 sm:px-8">
@@ -359,7 +380,7 @@ export function ProofingGalleryPage() {
             </button>
           </div>
         ) : (
-          <div className="columns-1 gap-5 sm:columns-2 lg:columns-3 xl:columns-4">
+          <div key={`grid-${retryKey}`} className="columns-1 gap-5 sm:columns-2 lg:columns-3 xl:columns-4">
             {filteredPhotos.map((photo, idx) => {
               const isLiked = photo.userReaction === 'like';
               const isDisliked = photo.userReaction === 'dislike';
@@ -381,6 +402,7 @@ export function ProofingGalleryPage() {
                       imgClassName="h-auto w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
                       showSeededWatermark={Boolean(photo.isSeeded)}
                       watermarkPreset={data.gallery.watermarkPreset}
+                      onImageError={reportImageError}
                     />
                   </button>
 
@@ -464,6 +486,8 @@ export function ProofingGalleryPage() {
           </div>
         )}
       </section>
+        </>
+      )}
 
       {/* Named Client Comment Drawer (Grid View) */}
       <CommentDrawer

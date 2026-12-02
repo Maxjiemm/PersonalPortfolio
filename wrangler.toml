@@ -9,16 +9,14 @@ binding = "ASSETS"
 not_found_handling = "single-page-application"
 run_worker_first = ["/api/*"]
 
-# Replace database_id with your D1 Database ID from Cloudflare Dashboard -> Storage & databases -> D1
+# Cloudflare D1 Database (metadata, likes, comments, delivery tokens, tracked storage sizes)
 [[d1_databases]]
 binding = "DB"
 database_name = "max-with-a-camera-db"
 database_id = "e631104a-4f13-445b-a132-defb72a572a3"
 
-[[r2_buckets]]
-binding = "MEDIA_BUCKET"
-bucket_name = "fotogallery"
-
+# Self-Hosted Buffalo NAS Gateway API configuration
+# Set NAS_API_KEY (plus ADMIN_PASSWORD and JWT_SECRET) as encrypted Secrets in Cloudflare Dashboard
 [vars]
-R2_BUCKET_NAME = "fotogallery"
-R2_PUBLIC_URL = "https://pub-d4a23879cb994beb9fbb0b4ad0ebfcd2.r2.dev"
+NAS_GATEWAY_URL = "https://nas.maxwithacamera.date"
+NAS_PROJECT_NAME = "photo-delivery"

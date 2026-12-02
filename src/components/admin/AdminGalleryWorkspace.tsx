@@ -176,7 +176,7 @@ export function AdminGalleryWorkspace({ detail, onRefresh, onDeleted, onOpenAnal
     });
   };
 
-  // Batch Upload Pipeline: Canvas Watermark WebP + Dual Presigned R2 PUT
+  // Batch Upload Pipeline: Canvas Watermark WebP + Sequential NAS Upload Proxy
   const executeBatchUpload = async () => {
     const snapshot = stagedQueueRef.current;
     const pendingCount = snapshot.filter((i) => i.stage === 'ready' || i.stage === 'error').length;
@@ -185,6 +185,7 @@ export function AdminGalleryWorkspace({ detail, onRefresh, onDeleted, onOpenAnal
     setUploading(true);
     const { succeeded, failed } = await runGalleryBatchUpload({
       galleryId: gallery.id,
+      gallerySlug: gallery.slug,
       items: snapshot,
       watermarkPreset,
       onUpdateItem: (id, patch) => {
@@ -791,9 +792,9 @@ export function AdminGalleryWorkspace({ detail, onRefresh, onDeleted, onOpenAnal
           <div className="border border-[#9F4A54]/30 bg-[#9F4A54]/5 p-5">
             <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
               <div>
-                <h4 className="text-sm font-semibold text-[#8A2F3A] dark:text-[#E18993]">Delete Gallery &amp; Free R2 Storage</h4>
+                <h4 className="text-sm font-semibold text-[#8A2F3A] dark:text-[#E18993]">Delete Gallery &amp; Remove NAS Files</h4>
                 <p className="mt-0.5 text-xs text-[#6E685F] dark:text-[#9A958C]">
-                  Permanently removes all photos, likes, comments, and stored objects for this shoot.
+                  Permanently removes all photos, likes, comments, and stored Buffalo NAS files for this shoot.
                 </p>
               </div>
               {!confirmDeleteGallery ? (
@@ -840,7 +841,7 @@ export function AdminGalleryWorkspace({ detail, onRefresh, onDeleted, onOpenAnal
                 Stage 2: Clean Unwatermarked Delivery Link
               </h3>
               <p className="mt-1 text-xs text-[#6E685F] dark:text-[#9A958C]">
-                Generate an unguessable delivery link serving full-resolution originals via presigned R2 URLs.
+                Generate an unguessable delivery link streaming full-resolution originals securely from your Buffalo NAS.
               </p>
 
               {/* Scope Radio Selector */}

@@ -1,12 +1,27 @@
 /**
- * Cloudflare Pages Functions API for max_with_a_camera
+ * Cloudflare Workers / Pages Functions API for max_with_a_camera
  * Catch-all route: /functions/api/[[route]].ts
  *
- * Uses native Web Crypto API (zero Node-only dependencies):
- * - D1 SQLite with parameterized prepared statements
- * - R2 S3-compatible AWS Signature v4 presigned PUT & GET URLs
+ * Uses native Web Crypto API & Fetch (zero Node-only dependencies):
+ * - D1 SQLite with parameterized prepared statements for metadata & storage tracking
+ * - Self-hosted Buffalo NAS Gateway API adapter (with NAS_API_KEY strictly server-side)
  * - HTTP-only signed HMAC-SHA256 JWT cookies + PBKDF2 password/PIN hashing
  */
+
+import {
+  buildNasPublicUrl,
+  checkNasHealth,
+  deleteFileFromNas,
+  deleteNasFilesInBatches,
+  fetchOriginalFromNas,
+  getNasConfig,
+  listNasFolder,
+  normalizeNasRelativePath,
+  probeNasAndTermuxTelemetry,
+  sanitizeNasFilename,
+  uploadFileToNas,
+  validateNasUploadFolder,
+} from '../../lib/nasGateway';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -20,26 +35,13 @@ interface D1Database {
   batch<T = unknown>(statements: D1PreparedStatement[]): Promise<T[]>;
 }
 
-interface R2Bucket {
-  delete(keys: string | string[]): Promise<void>;
-  get(key: string): Promise<{ body: ReadableStream | null; httpMetadata?: { contentType?: string } } | null>;
-  list(options?: { prefix?: string; cursor?: string; limit?: number }): Promise<{
-    objects: Array<{ key: string; size: number; uploaded?: Date }>;
-    truncated: boolean;
-    cursor?: string;
-  }>;
-}
-
 export interface Env {
   DB: D1Database;
-  MEDIA_BUCKET: R2Bucket;
   ADMIN_PASSWORD?: string;
   JWT_SECRET?: string;
-  R2_ACCOUNT_ID?: string;
-  R2_BUCKET_NAME?: string;
-  R2_PUBLIC_URL?: string;
-  R2_ACCESS_KEY_ID?: string;
-  R2_SECRET_ACCESS_KEY?: string;
+  NAS_GATEWAY_URL?: string;
+  NAS_PROJECT_NAME?: string;
+  NAS_API_KEY?: string;
   RESEND_API_KEY?: string;
   RESEND_FROM_EMAIL?: string;
   BOOKING_NOTIFY_EMAIL?: string;
@@ -51,13 +53,35 @@ interface PagesContext {
   params: { route?: string[] };
 }
 
-const TEN_GB_BYTES = 10 * 1024 * 1024 * 1024;
 const ADMIN_COOKIE_NAME = 'mwac_admin_session';
 const DEFAULT_BOOKING_NOTIFY_EMAIL = 'maxim.klinkhamer@gmail.com';
 const DEFAULT_RESEND_FROM = 'max_with_a_camera <onboarding@resend.dev>';
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_BOOKING_STATUSES = new Set(['new', 'replied', 'booked', 'archived']);
+const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
+const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
 const encoder = new TextEncoder();
+
+let storageColumnsEnsured = false;
+
+async function ensurePhotoStorageColumns(db: D1Database): Promise<void> {
+  if (storageColumnsEnsured) return;
+  try {
+    const { results } = await db.prepare('PRAGMA table_info(photos)').all<{ name: string }>();
+    const names = new Set(results.map((r) => String(r.name)));
+    if (!names.has('original_bytes')) {
+      await db.prepare('ALTER TABLE photos ADD COLUMN original_bytes INTEGER NOT NULL DEFAULT 0').run();
+      await db.prepare('UPDATE photos SET original_bytes = original_size_bytes WHERE original_bytes = 0 AND original_size_bytes > 0').run();
+    }
+    if (!names.has('preview_bytes')) {
+      await db.prepare('ALTER TABLE photos ADD COLUMN preview_bytes INTEGER NOT NULL DEFAULT 0').run();
+      await db.prepare('UPDATE photos SET preview_bytes = preview_size_bytes WHERE preview_bytes = 0 AND preview_size_bytes > 0').run();
+    }
+    storageColumnsEnsured = true;
+  } catch {
+    // Allow requests to continue using original_size_bytes / preview_size_bytes if PRAGMA/ALTER is restricted
+  }
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -209,8 +233,7 @@ function sanitizeSlug(raw: string): string {
 }
 
 function sanitizeFilename(raw: string): string {
-  const base = raw.split(/[/\\]/).pop() || 'photo.jpg';
-  return base.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 140) || 'photo.jpg';
+  return sanitizeNasFilename(raw);
 }
 
 function parseCookies(cookieHeader: string | null): Record<string, string> {
@@ -224,14 +247,6 @@ function parseCookies(cookieHeader: string | null): Record<string, string> {
     out[k] = decodeURIComponent(v);
   }
   return out;
-}
-
-async function sha256Hex(data: string | Uint8Array): Promise<string> {
-  const raw = typeof data === 'string' ? encoder.encode(data) : data;
-  const bytes = new Uint8Array(raw.byteLength);
-  bytes.set(raw);
-  const hash = await crypto.subtle.digest('SHA-256', bytes);
-  return toHex(hash);
 }
 
 async function hmacSha256(keyBytes: Uint8Array | string, data: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -352,80 +367,8 @@ function verifyCsrfHeader(request: Request): boolean {
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Cloudflare R2 AWS Signature v4 Presigned URL Generator (Pure Web Crypto)
-// ---------------------------------------------------------------------------
-
-function encodeRfc3986(str: string): string {
-  return encodeURIComponent(str).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-}
-
-async function createR2PresignedUrl(
-  env: Env,
-  method: 'GET' | 'PUT',
-  objectKey: string,
-  expiresSeconds: number,
-  extraQuery: Record<string, string> = {}
-): Promise<string> {
-  const accountId = env.R2_ACCOUNT_ID?.trim();
-  const bucket = env.R2_BUCKET_NAME?.trim() || 'max-with-a-camera-media';
-  const accessKeyId = env.R2_ACCESS_KEY_ID?.trim();
-  const secretAccessKey = env.R2_SECRET_ACCESS_KEY?.trim();
-
-  if (!accountId || !accessKeyId || !secretAccessKey) {
-    throw new Error('Missing R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, or R2_SECRET_ACCESS_KEY secrets.');
-  }
-
-  const host = `${accountId}.r2.cloudflarestorage.com`;
-  const region = 'auto';
-  const service = 's3';
-
-  const now = new Date();
-  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  const dateStamp = amzDate.slice(0, 8);
-  const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`;
-
-  const encodedKey = objectKey
-    .split('/')
-    .map((seg) => encodeRfc3986(seg))
-    .join('/');
-  const canonicalUri = `/${encodeRfc3986(bucket)}/${encodedKey}`;
-
-  const queryEntries: Record<string, string> = {
-    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
-    'X-Amz-Credential': `${accessKeyId}/${credentialScope}`,
-    'X-Amz-Date': amzDate,
-    'X-Amz-Expires': String(expiresSeconds),
-    'X-Amz-SignedHeaders': 'host',
-    ...extraQuery,
-  };
-
-  const canonicalQuery = Object.keys(queryEntries)
-    .sort()
-    .map((k) => `${encodeRfc3986(k)}=${encodeRfc3986(queryEntries[k])}`)
-    .join('&');
-
-  const canonicalHeaders = `host:${host}\n`;
-  const canonicalRequest = [method, canonicalUri, canonicalQuery, canonicalHeaders, 'host', 'UNSIGNED-PAYLOAD'].join('\n');
-
-  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, await sha256Hex(canonicalRequest)].join('\n');
-
-  const kDate = await hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
-  const kRegion = await hmacSha256(kDate, region);
-  const kService = await hmacSha256(kRegion, service);
-  const kSigning = await hmacSha256(kService, 'aws4_request');
-  const signature = toHex(await hmacSha256(kSigning, stringToSign));
-
-  return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
-}
-
 function getPreviewUrl(env: Env, key: string): string {
-  if (key.startsWith('/')) return key;
-  const base = (env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
-  if (base) {
-    return `${base}/${key}`;
-  }
-  return `/api/media/${key}`;
+  return buildNasPublicUrl(getNasConfig(env), key);
 }
 
 function safeParseArray(raw: unknown): string[] {
@@ -438,8 +381,96 @@ function safeParseArray(raw: unknown): string[] {
   }
 }
 
+async function computeStorageBreakdown(db: D1Database): Promise<{
+  totalBytes: number;
+  originalsBytes: number;
+  previewsBytes: number;
+  portfolioBytes: number;
+  galleryCount: number;
+  photoCount: number;
+  portfolioCount: number;
+}> {
+  await ensurePhotoStorageColumns(db);
+
+  const photoAgg = await db
+    .prepare(
+      `SELECT
+         COUNT(*) AS photo_count,
+         COALESCE(SUM(CASE WHEN original_bytes > 0 THEN original_bytes ELSE original_size_bytes END), 0) AS originals_bytes,
+         COALESCE(SUM(CASE WHEN preview_bytes > 0 THEN preview_bytes ELSE preview_size_bytes END), 0) AS previews_bytes
+       FROM photos`
+    )
+    .first<{ photo_count: number; originals_bytes: number; previews_bytes: number }>();
+
+  const portfolioAgg = await db
+    .prepare('SELECT COUNT(*) AS portfolio_count, COALESCE(SUM(size_bytes), 0) AS portfolio_bytes FROM portfolio_items')
+    .first<{ portfolio_count: number; portfolio_bytes: number }>();
+
+  const galleryAgg = await db
+    .prepare('SELECT COUNT(*) AS gallery_count FROM galleries')
+    .first<{ gallery_count: number }>();
+
+  const originalsBytes = Number(photoAgg?.originals_bytes || 0);
+  const previewsBytes = Number(photoAgg?.previews_bytes || 0);
+  const portfolioBytes = Number(portfolioAgg?.portfolio_bytes || 0);
+
+  return {
+    totalBytes: originalsBytes + previewsBytes + portfolioBytes,
+    originalsBytes,
+    previewsBytes,
+    portfolioBytes,
+    galleryCount: Number(galleryAgg?.gallery_count || 0),
+    photoCount: Number(photoAgg?.photo_count || 0),
+    portfolioCount: Number(portfolioAgg?.portfolio_count || 0),
+  };
+}
+
+async function deleteGalleryWithNasCleanup(
+  env: Env,
+  galleryId: string,
+  chunked: boolean
+): Promise<{ ok: true; deleted: boolean; remainingPhotos: number; removedInChunk: number }> {
+  const nasConfig = getNasConfig(env);
+  const chunkLimit = chunked ? 12 : 10_000;
+
+  const { results: photoBatch } = await env.DB.prepare(
+    'SELECT id, preview_key, original_key, is_seeded FROM photos WHERE gallery_id = ? LIMIT ?'
+  )
+    .bind(galleryId, chunkLimit)
+    .all<{ id: string; preview_key: string; original_key: string; is_seeded: number }>();
+
+  const keysToDelete: string[] = [];
+  for (const p of photoBatch) {
+    if (!p.is_seeded) {
+      if (p.preview_key && !p.preview_key.startsWith('/')) keysToDelete.push(p.preview_key);
+      if (p.original_key && !p.original_key.startsWith('/')) keysToDelete.push(p.original_key);
+    }
+  }
+
+  if (keysToDelete.length > 0 && nasConfig.configured) {
+    await deleteNasFilesInBatches(nasConfig, keysToDelete, 3);
+  }
+
+  if (chunked && photoBatch.length > 0) {
+    const deleteStmts = photoBatch.map((p) => env.DB.prepare('DELETE FROM photos WHERE id = ?').bind(p.id));
+    await env.DB.batch(deleteStmts);
+
+    const remainingRow = await env.DB.prepare('SELECT COUNT(*) AS cnt FROM photos WHERE gallery_id = ?')
+      .bind(galleryId)
+      .first<{ cnt: number }>();
+    const remainingPhotos = Number(remainingRow?.cnt || 0);
+
+    if (remainingPhotos > 0) {
+      return { ok: true, deleted: false, remainingPhotos, removedInChunk: photoBatch.length };
+    }
+  }
+
+  await env.DB.prepare('DELETE FROM galleries WHERE id = ?').bind(galleryId).run();
+  return { ok: true, deleted: true, remainingPhotos: 0, removedInChunk: photoBatch.length };
+}
+
 // ---------------------------------------------------------------------------
-// Main Pages Function Entrypoint
+// Main Pages Function / Worker Entrypoint
 // ---------------------------------------------------------------------------
 
 export const onRequest = async (context: PagesContext): Promise<Response> => {
@@ -447,37 +478,125 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/^\/api/, '') || '/';
   const method = request.method.toUpperCase();
+  const nasConfig = getNasConfig(env);
 
   try {
-    // Public R2 preview fallback proxy if R2_PUBLIC_URL isn't set
-    if (method === 'GET' && pathname.startsWith('/media/previews/')) {
-      const key = pathname.replace(/^\/media\//, '');
-      if (key.includes('..') || !key.startsWith('previews/')) {
-        return json({ error: 'Invalid media key' }, 400);
-      }
-      const obj = await env.MEDIA_BUCKET.get(key);
-      if (!obj || !obj.body) return new Response('Not found', { status: 404 });
-      return new Response(obj.body, {
-        headers: {
-          'Content-Type': obj.httpMetadata?.contentType || 'image/webp',
-          'Cache-Control': 'public, max-age=31536000, immutable',
-        },
+    // -----------------------------------------------------------------------
+    // Public NAS Gateway Health Probe (for Offline Resilience Banner)
+    // -----------------------------------------------------------------------
+    if (method === 'GET' && pathname === '/nas/health') {
+      const health = await checkNasHealth(nasConfig, 4000);
+      return json({
+        online: health.online,
+        nasConnected: health.nasConnected,
+        status: health.status,
+        latencyMs: health.latencyMs,
+        itemsInRoot: health.itemsInRoot,
+        mode: 'nas',
       });
     }
 
-    if (method === 'GET' && pathname.startsWith('/media/portfolio/')) {
-      const key = pathname.replace(/^\/media\//, '');
-      if (key.includes('..') || !key.startsWith('portfolio/')) {
-        return json({ error: 'Invalid media key' }, 400);
+    // -----------------------------------------------------------------------
+    // Protected Upload Proxy (POST /api/upload)
+    // Keeps NAS_API_KEY strictly on the server while forwarding multipart/form-data
+    // -----------------------------------------------------------------------
+    if (method === 'POST' && pathname === '/upload') {
+      if (!verifyCsrfHeader(request)) return json({ error: 'Invalid request origin' }, 403);
+      if (!(await isAdminAuthenticated(request, env))) {
+        return json({ error: 'Unauthorized' }, 401);
       }
-      const obj = await env.MEDIA_BUCKET.get(key);
-      if (!obj || !obj.body) return new Response('Not found', { status: 404 });
-      return new Response(obj.body, {
-        headers: {
-          'Content-Type': obj.httpMetadata?.contentType || 'image/webp',
-          'Cache-Control': 'public, max-age=31536000, immutable',
-        },
-      });
+
+      if (!nasConfig.configured) {
+        return json(
+          { error: 'NAS_API_KEY secret is not configured in Cloudflare Workers environment variables.' },
+          503
+        );
+      }
+
+      const formData = await request.formData().catch(() => null);
+      if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
+
+      const file = formData.get('file');
+      const rawFolder = String(formData.get('folder') || '').trim();
+      const rawFilename = String(formData.get('filename') || '').trim();
+
+      if (!(file instanceof Blob) || file.size === 0) {
+        return json({ error: 'Missing or empty file field' }, 400);
+      }
+
+      const safeFolder = validateNasUploadFolder(rawFolder);
+      if (!safeFolder) {
+        return json({ error: 'Invalid upload folder. Allowed: portfolio, <slug>/previews, <slug>/originals' }, 400);
+      }
+
+      const fallbackName = file instanceof File && file.name ? file.name : 'photo.jpg';
+      const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+
+      try {
+        const uploaded = await uploadFileToNas(nasConfig, {
+          file,
+          folder: safeFolder,
+          filename: safeFilename,
+        });
+        return json({
+          success: true,
+          filename: uploaded.filename,
+          key: uploaded.relativePath,
+          publicUrl: uploaded.publicUrl,
+          sizeBytes: uploaded.sizeBytes,
+          storage: 'nas',
+        });
+      } catch (err) {
+        const e = err as Error & { status?: number; nasOffline?: boolean };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json(
+            {
+              error: 'Gallery Temporarily Offline — Buffalo NAS Gateway could not be reached.',
+              nasOffline: true,
+            },
+            503
+          );
+        }
+        return json({ error: e.message || 'NAS upload failed' }, 502);
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Protected Delete Proxy Aliases (DELETE /api/photos/:photoId & DELETE /api/galleries/:slug)
+    // -----------------------------------------------------------------------
+    const directPhotoDeleteMatch = pathname.match(/^\/photos\/([a-zA-Z0-9_-]+)$/);
+    if (method === 'DELETE' && directPhotoDeleteMatch) {
+      if (!verifyCsrfHeader(request)) return json({ error: 'Invalid request origin' }, 403);
+      if (!(await isAdminAuthenticated(request, env))) return json({ error: 'Unauthorized' }, 401);
+
+      const photoId = directPhotoDeleteMatch[1];
+      const photo = await env.DB.prepare('SELECT preview_key, original_key, is_seeded FROM photos WHERE id = ?')
+        .bind(photoId)
+        .first<{ preview_key: string; original_key: string; is_seeded: number }>();
+      if (!photo) return json({ error: 'Photo not found' }, 404);
+
+      if (!photo.is_seeded && nasConfig.configured) {
+        const keys = [photo.preview_key, photo.original_key].filter((k) => k && !k.startsWith('/'));
+        if (keys.length > 0) await deleteNasFilesInBatches(nasConfig, keys, 2);
+      }
+      await env.DB.prepare('DELETE FROM photos WHERE id = ?').bind(photoId).run();
+      return json({ ok: true });
+    }
+
+    const directGalleryDeleteMatch = pathname.match(/^\/galleries\/([a-z0-9-]+)$/);
+    if (method === 'DELETE' && directGalleryDeleteMatch) {
+      if (!verifyCsrfHeader(request)) return json({ error: 'Invalid request origin' }, 403);
+      if (!(await isAdminAuthenticated(request, env))) return json({ error: 'Unauthorized' }, 401);
+
+      const slug = directGalleryDeleteMatch[1];
+      const gallery = await env.DB.prepare('SELECT id FROM galleries WHERE slug = ?')
+        .bind(slug)
+        .first<{ id: string }>();
+      if (!gallery) return json({ error: 'Gallery not found' }, 404);
+
+      const chunked = url.searchParams.get('chunk') === '1';
+      const result = await deleteGalleryWithNasCleanup(env, gallery.id, chunked);
+      return json(result);
     }
 
     // -----------------------------------------------------------------------
@@ -547,10 +666,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const slug = pinVerifyMatch[1];
       const body = (await request.json().catch(() => ({}))) as { pin?: string };
       const pin = String(body.pin || '').trim();
-      const gallery = await env.DB.prepare('SELECT id, access_pin_hash FROM galleries WHERE slug = ?').bind(slug).first<{
-        id: string;
-        access_pin_hash: string | null;
-      }>();
+      const gallery = await env.DB.prepare('SELECT id, access_pin_hash FROM galleries WHERE slug = ?')
+        .bind(slug)
+        .first<{ id: string; access_pin_hash: string | null }>();
       if (!gallery) return json({ error: 'Gallery not found' }, 404);
       if (!gallery.access_pin_hash) return json({ verified: true });
 
@@ -606,7 +724,6 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         return json({ requiresPin: true, gallery: baseGallery, photos: [] });
       }
 
-      // Best-effort client view logging (deduplicated within 10s per session)
       try {
         const viewerSession = sessionId || 'anonymous';
         const recentView = await env.DB.prepare(
@@ -765,10 +882,102 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // -----------------------------------------------------------------------
-    // Stage 2: Clean Unwatermarked Delivery (/api/deliver/:deliveryToken)
+    // Stage 2: Clean Original Download Proxy
+    // GET /api/deliver/:deliveryToken/photo/:photoId
+    // -----------------------------------------------------------------------
+    const deliverPhotoMatch = pathname.match(/^\/deliver\/([a-zA-Z0-9_-]+)\/photo\/([a-zA-Z0-9_-]+)$/);
+    if (method === 'GET' && deliverPhotoMatch) {
+      const token = deliverPhotoMatch[1];
+      const photoId = deliverPhotoMatch[2];
+      const inlineView = url.searchParams.get('view') === '1';
+
+      const g = await env.DB.prepare('SELECT id, slug, delivery_scope FROM galleries WHERE delivery_token = ?')
+        .bind(token)
+        .first<{ id: string; slug: string; delivery_scope: string }>();
+      if (!g) return json({ error: 'Delivery link is invalid or has been revoked' }, 404);
+
+      const photo = await env.DB.prepare(
+        'SELECT id, original_filename, original_key, is_seeded FROM photos WHERE id = ? AND gallery_id = ?'
+      )
+        .bind(photoId, g.id)
+        .first<{ id: string; original_filename: string; original_key: string; is_seeded: number }>();
+      if (!photo) return json({ error: 'Photograph not found in this delivery' }, 404);
+
+      const scope = String(g.delivery_scope || 'liked');
+      if (scope === 'liked') {
+        const likedRow = await env.DB.prepare(
+          "SELECT id FROM photo_reactions WHERE photo_id = ? AND reaction = 'like' LIMIT 1"
+        )
+          .bind(photo.id)
+          .first();
+        if (!likedRow) {
+          return json({ error: 'This photograph is not included in the Liked Photos delivery set' }, 403);
+        }
+      }
+
+      const safeFilename = sanitizeFilename(photo.original_filename || 'photo.jpg');
+      const rawKey = String(photo.original_key || '');
+
+      // Seeded demo image fallback
+      if (rawKey.startsWith('/')) {
+        return Response.redirect(new URL(rawKey, url.origin).toString(), 302);
+      }
+
+      const normalizedKey = normalizeNasRelativePath(rawKey);
+      if (!normalizedKey) {
+        return json({ error: 'Invalid original file path' }, 400);
+      }
+
+      if (!nasConfig.configured) {
+        return json(
+          { error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true },
+          503
+        );
+      }
+
+      try {
+        const upstream = await fetchOriginalFromNas(nasConfig, normalizedKey);
+        if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+          return json(
+            { error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true },
+            503
+          );
+        }
+        if (!upstream.ok || !upstream.body) {
+          return json(
+            { error: upstream.status === 404 ? 'Original file not found on NAS' : 'Unable to stream original file' },
+            upstream.status === 404 ? 404 : 502
+          );
+        }
+
+        const headers = new Headers();
+        headers.set('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+        const contentLength = upstream.headers.get('content-length');
+        if (contentLength) headers.set('Content-Length', contentLength);
+        headers.set(
+          'Content-Disposition',
+          `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
+        );
+        headers.set('Cache-Control', 'private, max-age=300');
+
+        return new Response(upstream.body, {
+          status: 200,
+          headers,
+        });
+      } catch {
+        return json(
+          { error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true },
+          503
+        );
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 2: Clean Unwatermarked Delivery Manifest (/api/deliver/:deliveryToken)
     // -----------------------------------------------------------------------
     const deliverMatch = pathname.match(/^\/deliver\/([a-zA-Z0-9_-]+)$/);
     if (method === 'GET' && deliverMatch) {
+      await ensurePhotoStorageColumns(env.DB);
       const token = deliverMatch[1];
       const g = await env.DB.prepare(
         `SELECT id, slug, title, client_name, shoot_date, hero_layout, hero_photo_ids, delivery_scope
@@ -805,40 +1014,42 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const photoQuery =
         scope === 'liked'
           ? `SELECT DISTINCT p.id, p.gallery_id, p.original_filename, p.preview_key, p.original_key,
-                    p.width, p.height, p.original_size_bytes, p.sort_order
+                    p.width, p.height, p.original_size_bytes, p.original_bytes, p.sort_order
              FROM photos p
              INNER JOIN photo_reactions r ON r.photo_id = p.id AND r.reaction = 'like'
              WHERE p.gallery_id = ?
              ORDER BY p.sort_order ASC`
           : `SELECT id, gallery_id, original_filename, preview_key, original_key,
-                    width, height, original_size_bytes, sort_order
+                    width, height, original_size_bytes, original_bytes, sort_order
              FROM photos
              WHERE gallery_id = ?
              ORDER BY sort_order ASC`;
 
       const { results: photoRows } = await env.DB.prepare(photoQuery).bind(g.id).all<Record<string, unknown>>();
 
-      const photos = await Promise.all(
-        photoRows.map(async (p) => {
-          const origKey = String(p.original_key);
-          const originalUrl = origKey.startsWith('/')
-            ? origKey
-            : await createR2PresignedUrl(env, 'GET', origKey, 3600, {
-                'response-content-disposition': `attachment; filename="${sanitizeFilename(String(p.original_filename))}"`,
-              });
-          return {
-            id: String(p.id),
-            galleryId: String(p.gallery_id),
-            originalFilename: String(p.original_filename),
-            originalUrl,
-            previewUrl: originalUrl,
-            width: Number(p.width || 1600),
-            height: Number(p.height || 1067),
-            originalSizeBytes: Number(p.original_size_bytes || 0),
-            sortOrder: Number(p.sort_order || 0),
-          };
-        })
-      );
+      const encodedToken = encodeURIComponent(token);
+      const photos = photoRows.map((p) => {
+        const origKey = String(p.original_key || '');
+        const pid = String(p.id);
+        const originalUrl = origKey.startsWith('/')
+          ? origKey
+          : `/api/deliver/${encodedToken}/photo/${encodeURIComponent(pid)}`;
+        const previewUrl = origKey.startsWith('/')
+          ? origKey
+          : `/api/deliver/${encodedToken}/photo/${encodeURIComponent(pid)}?view=1`;
+        const sizeBytes = Number(p.original_bytes || 0) || Number(p.original_size_bytes || 0);
+        return {
+          id: pid,
+          galleryId: String(p.gallery_id),
+          originalFilename: String(p.original_filename),
+          originalUrl,
+          previewUrl,
+          width: Number(p.width || 1600),
+          height: Number(p.height || 1067),
+          originalSizeBytes: sizeBytes,
+          sortOrder: Number(p.sort_order || 0),
+        };
+      });
 
       return json({
         gallery: {
@@ -988,34 +1199,69 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
     }
 
-    // Admin Overview (Galleries + Storage + Portfolio)
-    if (method === 'GET' && pathname === '/admin/overview') {
-      const { results: gRows } = await env.DB.prepare(
-        `SELECT g.*,
-           (SELECT COUNT(*) FROM photos p WHERE p.gallery_id = g.id) AS photo_count,
-           (SELECT COUNT(DISTINCT p.id) FROM photos p INNER JOIN photo_reactions r ON r.photo_id = p.id AND r.reaction = 'like' WHERE p.gallery_id = g.id) AS liked_photo_count,
-           (SELECT COUNT(*) FROM photo_comments c INNER JOIN photos p ON p.id = c.photo_id WHERE p.gallery_id = g.id) AS comment_count,
-           (SELECT COUNT(*) FROM gallery_views v WHERE v.gallery_id = g.id) AS view_count,
-           (SELECT MAX(v.viewed_at) FROM gallery_views v WHERE v.gallery_id = g.id) AS last_viewed_at,
-           (SELECT COALESCE(SUM(p.original_size_bytes + p.preview_size_bytes), 0) FROM photos p WHERE p.gallery_id = g.id) AS storage_bytes,
-           (SELECT p.preview_key FROM photos p WHERE p.gallery_id = g.id ORDER BY p.sort_order ASC LIMIT 1) AS cover_key
-         FROM galleries g
-         ORDER BY g.created_at DESC`
-      ).all<Record<string, unknown>>();
-
-      const { results: pRows } = await env.DB.prepare(
-        `SELECT * FROM portfolio_items ORDER BY priority DESC, featured DESC, sort_order ASC, created_at DESC`
-      ).all<Record<string, unknown>>();
-
-      const galleryStorage = gRows.reduce((acc, row) => acc + Number(row.storage_bytes || 0), 0);
-      const portfolioStorage = pRows.reduce((acc, row) => acc + Number(row.size_bytes || 0), 0);
-      const unreadBookingsRow = await env.DB.prepare(
-        "SELECT COUNT(*) AS count FROM bookings WHERE status = 'new'"
-      ).first<{ count: number }>();
+    // Admin NAS & Termux Phone Telemetry Probe
+    if (method === 'GET' && pathname === '/admin/nas/telemetry') {
+      const [{ health, termux }, storage] = await Promise.all([
+        probeNasAndTermuxTelemetry(nasConfig),
+        computeStorageBreakdown(env.DB),
+      ]);
 
       return json({
-        storageUsedBytes: galleryStorage + portfolioStorage,
-        storageQuotaBytes: TEN_GB_BYTES,
+        gatewayUrl: nasConfig.gatewayUrl,
+        projectName: nasConfig.projectName,
+        configured: nasConfig.configured,
+        mode: 'nas',
+        health,
+        termux,
+        storage,
+        checkedAt: new Date().toISOString(),
+      });
+    }
+
+    // Admin Overview (Galleries + Live NAS Status + D1 Storage + Portfolio)
+    if (method === 'GET' && pathname === '/admin/overview') {
+      await ensurePhotoStorageColumns(env.DB);
+
+      const [{ results: gRows }, { results: pRows }, unreadBookingsRow, storage, nasHealth] = await Promise.all([
+        env.DB.prepare(
+          `SELECT g.*,
+             (SELECT COUNT(*) FROM photos p WHERE p.gallery_id = g.id) AS photo_count,
+             (SELECT COUNT(DISTINCT p.id) FROM photos p INNER JOIN photo_reactions r ON r.photo_id = p.id AND r.reaction = 'like' WHERE p.gallery_id = g.id) AS liked_photo_count,
+             (SELECT COUNT(*) FROM photo_comments c INNER JOIN photos p ON p.id = c.photo_id WHERE p.gallery_id = g.id) AS comment_count,
+             (SELECT COUNT(*) FROM gallery_views v WHERE v.gallery_id = g.id) AS view_count,
+             (SELECT MAX(v.viewed_at) FROM gallery_views v WHERE v.gallery_id = g.id) AS last_viewed_at,
+             (SELECT COALESCE(SUM(
+                (CASE WHEN p.original_bytes > 0 THEN p.original_bytes ELSE p.original_size_bytes END) +
+                (CASE WHEN p.preview_bytes > 0 THEN p.preview_bytes ELSE p.preview_size_bytes END)
+              ), 0) FROM photos p WHERE p.gallery_id = g.id) AS storage_bytes,
+             (SELECT p.preview_key FROM photos p WHERE p.gallery_id = g.id ORDER BY p.sort_order ASC LIMIT 1) AS cover_key
+           FROM galleries g
+           ORDER BY g.created_at DESC`
+        ).all<Record<string, unknown>>(),
+        env.DB.prepare(
+          `SELECT * FROM portfolio_items ORDER BY priority DESC, featured DESC, sort_order ASC, created_at DESC`
+        ).all<Record<string, unknown>>(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM bookings WHERE status = 'new'").first<{ count: number }>(),
+        computeStorageBreakdown(env.DB),
+        checkNasHealth(nasConfig, 2500),
+      ]);
+
+      return json({
+        storageUsedBytes: storage.totalBytes,
+        storageBreakdown: {
+          originalsBytes: storage.originalsBytes,
+          previewsBytes: storage.previewsBytes,
+          portfolioBytes: storage.portfolioBytes,
+        },
+        nas: {
+          gatewayUrl: nasConfig.gatewayUrl,
+          projectName: nasConfig.projectName,
+          configured: nasConfig.configured,
+          online: nasHealth.online,
+          nasConnected: nasHealth.nasConnected,
+          latencyMs: nasHealth.latencyMs,
+          mode: 'nas',
+        },
         unreadBookingsCount: Number(unreadBookingsRow?.count || 0),
         galleries: gRows.map((g) => ({
           id: g.id,
@@ -1226,6 +1472,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     // Admin Gallery Detail
     const adminGalleryMatch = pathname.match(/^\/admin\/galleries\/([a-zA-Z0-9_-]+)$/);
     if (method === 'GET' && adminGalleryMatch) {
+      await ensurePhotoStorageColumns(env.DB);
       const id = adminGalleryMatch[1];
       const g = await env.DB.prepare('SELECT * FROM galleries WHERE id = ?').bind(id).first<Record<string, unknown>>();
       if (!g) return json({ error: 'Gallery not found' }, 404);
@@ -1262,7 +1509,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           if (r.reaction === 'dislike') dislikesCount++;
         }
         if (likesCount > 0) likedPhotoCount++;
-        storageBytes += Number(p.original_size_bytes || 0) + Number(p.preview_size_bytes || 0);
+        const origBytes = Number(p.original_bytes || 0) || Number(p.original_size_bytes || 0);
+        const prevBytes = Number(p.preview_bytes || 0) || Number(p.preview_size_bytes || 0);
+        storageBytes += origBytes + prevBytes;
         return {
           id: pid,
           galleryId: String(p.gallery_id),
@@ -1272,8 +1521,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           previewUrl: getPreviewUrl(env, String(p.preview_key)),
           width: Number(p.width || 1600),
           height: Number(p.height || 1067),
-          originalSizeBytes: Number(p.original_size_bytes || 0),
-          previewSizeBytes: Number(p.preview_size_bytes || 0),
+          originalSizeBytes: origBytes,
+          previewSizeBytes: prevBytes,
           sortOrder: Number(p.sort_order || 0),
           likesCount,
           dislikesCount,
@@ -1371,64 +1620,35 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       return json({ ok: true });
     }
 
-    // Delete Gallery & Purge R2 Objects
+    // Delete Gallery & Purge NAS Files in Safe Small Batches (supports ?chunk=1 for large shoots)
     if (method === 'DELETE' && adminGalleryMatch) {
       const id = adminGalleryMatch[1];
-      const { results: photos } = await env.DB.prepare(
-        'SELECT preview_key, original_key, is_seeded FROM photos WHERE gallery_id = ?'
-      )
-        .bind(id)
-        .all<{ preview_key: string; original_key: string; is_seeded: number }>();
+      const exists = await env.DB.prepare('SELECT id FROM galleries WHERE id = ?').bind(id).first();
+      if (!exists) return json({ error: 'Gallery not found' }, 404);
 
-      const keysToDelete: string[] = [];
-      for (const p of photos) {
-        if (!p.is_seeded) {
-          if (p.preview_key && !p.preview_key.startsWith('/')) keysToDelete.push(p.preview_key);
-          if (p.original_key && !p.original_key.startsWith('/')) keysToDelete.push(p.original_key);
-        }
-      }
-      if (keysToDelete.length > 0) {
-        await env.MEDIA_BUCKET.delete(keysToDelete);
-      }
-
-      await env.DB.prepare('DELETE FROM galleries WHERE id = ?').bind(id).run();
-      return json({ ok: true });
+      const chunked = url.searchParams.get('chunk') === '1';
+      const result = await deleteGalleryWithNasCleanup(env, id, chunked);
+      return json(result);
     }
 
-    // Presign Dual Upload URLs (Watermarked WebP Preview + Private Original)
-    const presignMatch = pathname.match(/^\/admin\/galleries\/([a-zA-Z0-9_-]+)\/presign-upload$/);
-    if (method === 'POST' && presignMatch) {
-      const id = presignMatch[1];
-      const g = await env.DB.prepare('SELECT slug FROM galleries WHERE id = ?').bind(id).first<{ slug: string }>();
-      if (!g) return json({ error: 'Gallery not found' }, 404);
-
-      const body = (await request.json().catch(() => ({}))) as { originalFilename?: string };
-      const sanitized = sanitizeFilename(String(body.originalFilename || 'photo.jpg'));
-      const photoId = randomHex(10);
-      const previewKey = `previews/${g.slug}/${photoId}.webp`;
-      const originalKey = `originals/${g.slug}/${photoId}-${sanitized}`;
-
-      const [previewUploadUrl, originalUploadUrl] = await Promise.all([
-        createR2PresignedUrl(env, 'PUT', previewKey, 900),
-        createR2PresignedUrl(env, 'PUT', originalKey, 900),
-      ]);
-
-      return json({ photoId, previewKey, originalKey, previewUploadUrl, originalUploadUrl });
-    }
-
-    // Register Uploaded Photo Metadata
+    // Register Uploaded Photo Metadata (populates preview_bytes & original_bytes in D1)
     const addPhotoMatch = pathname.match(/^\/admin\/galleries\/([a-zA-Z0-9_-]+)\/photos$/);
     if (method === 'POST' && addPhotoMatch) {
+      await ensurePhotoStorageColumns(env.DB);
       const galleryId = addPhotoMatch[1];
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const photoId = String(body.photoId || randomHex(10));
       const originalFilename = sanitizeFilename(String(body.originalFilename || 'photo.jpg'));
-      const previewKey = String(body.previewKey || '');
-      const originalKey = String(body.originalKey || '');
+      const previewKey = normalizeNasRelativePath(String(body.previewKey || '')) || '';
+      const originalKey = normalizeNasRelativePath(String(body.originalKey || '')) || '';
+      if (!previewKey || !originalKey) {
+        return json({ error: 'Valid previewKey and originalKey are required' }, 400);
+      }
+
       const width = Math.max(1, Number(body.width || 1600));
       const height = Math.max(1, Number(body.height || 1067));
-      const originalSizeBytes = Math.max(0, Number(body.originalSizeBytes || 0));
-      const previewSizeBytes = Math.max(0, Number(body.previewSizeBytes || 0));
+      const originalBytes = Math.max(0, Number(body.originalBytes ?? body.originalSizeBytes ?? 0));
+      const previewBytes = Math.max(0, Number(body.previewBytes ?? body.previewSizeBytes ?? 0));
 
       const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM photos WHERE gallery_id = ?')
         .bind(galleryId)
@@ -1437,10 +1657,23 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       await env.DB.prepare(
         `INSERT INTO photos (id, gallery_id, original_filename, preview_key, original_key, width, height,
-           original_size_bytes, preview_size_bytes, sort_order, is_seeded, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`
+           original_size_bytes, preview_size_bytes, original_bytes, preview_bytes, sort_order, is_seeded, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`
       )
-        .bind(photoId, galleryId, originalFilename, previewKey, originalKey, width, height, originalSizeBytes, previewSizeBytes, nextOrder)
+        .bind(
+          photoId,
+          galleryId,
+          originalFilename,
+          previewKey,
+          originalKey,
+          width,
+          height,
+          originalBytes,
+          previewBytes,
+          originalBytes,
+          previewBytes,
+          nextOrder
+        )
         .run();
 
       return json({ id: photoId }, 201);
@@ -1460,7 +1693,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       return json({ ok: true });
     }
 
-    // Delete Single Photo (DB + R2)
+    // Delete Single Photo (DB + NAS)
     const deletePhotoMatch = pathname.match(/^\/admin\/photos\/([a-zA-Z0-9_-]+)$/);
     if (method === 'DELETE' && deletePhotoMatch) {
       const photoId = deletePhotoMatch[1];
@@ -1469,9 +1702,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         .first<{ preview_key: string; original_key: string; is_seeded: number }>();
       if (!photo) return json({ error: 'Photo not found' }, 404);
 
-      if (!photo.is_seeded) {
+      if (!photo.is_seeded && nasConfig.configured) {
         const keys = [photo.preview_key, photo.original_key].filter((k) => k && !k.startsWith('/'));
-        if (keys.length > 0) await env.MEDIA_BUCKET.delete(keys);
+        if (keys.length > 0) await deleteNasFilesInBatches(nasConfig, keys, 2);
       }
       await env.DB.prepare('DELETE FROM photos WHERE id = ?').bind(photoId).run();
       return json({ ok: true });
@@ -1510,29 +1743,33 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       return json({ deliveryToken: token, deliveryScope: scope });
     }
 
-    // Portfolio Management Routes
-    if (method === 'POST' && pathname === '/admin/portfolio/sync-r2') {
-      const IMAGE_KEY_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
-      const HEX_ID_RE = /^[a-f0-9]{16,32}$/i;
-
-      const discovered: Array<{ key: string; size: number }> = [];
-      let cursor: string | undefined;
-      for (let page = 0; page < 10; page++) {
-        const listed = await env.MEDIA_BUCKET.list({ cursor, limit: 500 });
-        for (const obj of listed.objects) {
-          if (!obj.key || !IMAGE_KEY_RE.test(obj.key)) continue;
-          // Exclude private client gallery proofs and originals
-          if (obj.key.startsWith('previews/') || obj.key.startsWith('originals/')) continue;
-          discovered.push({ key: obj.key, size: Number(obj.size || 0) });
-        }
-        if (!listed.truncated || !listed.cursor) break;
-        cursor = listed.cursor;
+    // Import Portfolio Images from Buffalo NAS (`portfolio` folder)
+    if (method === 'POST' && pathname === '/admin/portfolio/sync-nas') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
       }
 
-      const { results: existingRows } = await env.DB.prepare('SELECT image_key FROM portfolio_items').all<{
+      let entries;
+      try {
+        entries = await listNasFolder(nasConfig, 'portfolio');
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily offline.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Unable to list NAS portfolio folder' }, 502);
+      }
+
+      const discovered = entries
+        .filter((e) => !e.isDirectory && IMAGE_KEY_RE.test(e.name))
+        .map((e) => ({ key: `portfolio/${e.name}`, size: Math.max(0, Number(e.size || 0)) }));
+
+      const { results: existingRows } = await env.DB.prepare('SELECT id, image_key, size_bytes FROM portfolio_items').all<{
+        id: string;
         image_key: string;
+        size_bytes: number;
       }>();
-      const existingKeys = new Set(existingRows.map((r) => String(r.image_key)));
+      const existingMap = new Map(existingRows.map((r) => [String(r.image_key), r]));
 
       const maxRow = await env.DB.prepare('SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM portfolio_items').first<{
         max_order: number;
@@ -1540,10 +1777,21 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       let nextOrder = Number(maxRow?.max_order ?? -1) + 1;
 
       const statements: D1PreparedStatement[] = [];
+      let imported = 0;
+      let updatedSizes = 0;
       let skipped = 0;
+
       for (const obj of discovered) {
-        if (existingKeys.has(obj.key)) {
-          skipped++;
+        const existing = existingMap.get(obj.key);
+        if (existing) {
+          if (obj.size > 0 && Number(existing.size_bytes || 0) !== obj.size) {
+            statements.push(
+              env.DB.prepare('UPDATE portfolio_items SET size_bytes = ? WHERE id = ?').bind(obj.size, existing.id)
+            );
+            updatedSizes++;
+          } else {
+            skipped++;
+          }
           continue;
         }
         const basename = (obj.key.split('/').pop() || '').replace(/\.[^.]+$/, '');
@@ -1555,6 +1803,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
              VALUES (?, ?, '', '', '', '', ?, 1600, 1200, ?, ?, 0, 0, 0, datetime('now'))`
           ).bind(id, title, obj.key, obj.size, nextOrder++)
         );
+        imported++;
       }
 
       if (statements.length > 0) {
@@ -1562,17 +1811,11 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       return json({
-        imported: statements.length,
+        imported,
+        updatedSizes,
         skipped,
         totalFound: discovered.length,
       });
-    }
-
-    if (method === 'POST' && pathname === '/admin/portfolio/presign-upload') {
-      const itemId = randomHex(10);
-      const imageKey = `portfolio/${itemId}.webp`;
-      const uploadUrl = await createR2PresignedUrl(env, 'PUT', imageKey, 900);
-      return json({ itemId, imageKey, uploadUrl });
     }
 
     if (method === 'POST' && pathname === '/admin/portfolio') {
@@ -1583,7 +1826,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const category = String(body.category || '').trim().slice(0, 240);
       const location = String(body.location || '').trim().slice(0, 80);
       const year = String(body.year || '').trim().slice(0, 12);
-      const imageKey = String(body.imageKey || '');
+      const imageKey = normalizeNasRelativePath(String(body.imageKey || '')) || '';
+      if (!imageKey) return json({ error: 'Valid imageKey is required' }, 400);
+
       const width = Math.max(1, Number(body.width || 1600));
       const height = Math.max(1, Number(body.height || 1200));
       const sizeBytes = Math.max(0, Number(body.sizeBytes || 0));
@@ -1650,8 +1895,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         .bind(id)
         .first<{ image_key: string; is_seeded: number }>();
       if (!item) return json({ error: 'Portfolio item not found' }, 404);
-      if (!item.is_seeded && item.image_key && !item.image_key.startsWith('/')) {
-        await env.MEDIA_BUCKET.delete(item.image_key);
+      if (!item.is_seeded && item.image_key && !item.image_key.startsWith('/') && nasConfig.configured) {
+        await deleteFileFromNas(nasConfig, item.image_key);
       }
       await env.DB.prepare('DELETE FROM portfolio_items WHERE id = ?').bind(id).run();
       return json({ ok: true });
