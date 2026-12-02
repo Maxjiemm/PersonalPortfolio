@@ -664,6 +664,18 @@ export async function fetchOriginalFromNas(
   );
 }
 
+function isFtpNotFoundMessage(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes('550') ||
+    lower.includes('no such file') ||
+    lower.includes('not found') ||
+    lower.includes('enoent') ||
+    lower.includes('failed to change directory') ||
+    lower.includes('cannot find')
+  );
+}
+
 /**
  * Lists files and subfolders inside any NAS folder (`GET ${NAS_GATEWAY_URL}/api/files?path=<folder>`).
  * Supports empty string `""` to list the project root directory.
@@ -705,6 +717,11 @@ export async function listNasFolder(config: NasConfig, folderPath: string): Prom
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    // Buffalo NAS FTP returns 550 ("No such file or directory") via HTTP 500 when a folder
+    // (such as photo-delivery, drive, or portfolio) has not been initialized with any files yet.
+    if (isFtpNotFoundMessage(errText)) {
+      return [];
+    }
     throw new Error(`Failed to list NAS folder (HTTP ${res.status})${errText ? `: ${errText.slice(0, 140)}` : ''}`);
   }
 
@@ -796,8 +813,10 @@ export async function deleteFileFromNas(config: NasConfig, relativePath: string)
       },
       10_000
     );
-    // 200/204/404 are all acceptable cleanup states
-    return res.ok || res.status === 404;
+    // 200/204/404 or FTP 550 ("No such file") are all acceptable cleanup states
+    if (res.ok || res.status === 404) return true;
+    const errText = await res.text().catch(() => '');
+    return isFtpNotFoundMessage(errText);
   } catch {
     return false;
   }
