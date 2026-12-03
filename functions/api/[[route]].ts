@@ -26,6 +26,23 @@ import {
   uploadFileToNas,
   validateNasUploadFolder,
 } from '../../lib/nasGateway';
+import {
+  API_SECURITY_HEADERS,
+  MAX_STUDIO_UPLOAD_BYTES,
+  extractClientIpFromHeaders,
+  resolveSafeStreamHeaders,
+  validateAdminDriveUpload,
+  verifyMediaMagicBytes,
+} from '../../lib/security';
+import {
+  buildNasAlertEmail,
+  evaluateNasAlerts,
+  getDefaultNasAlertConfig,
+  sanitizeNasAlertConfig,
+  type NasActiveAlert,
+  type NasAlertConfig,
+  type NasAlertLogItem,
+} from '../../lib/nasAlerts';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -68,6 +85,7 @@ const encoder = new TextEncoder();
 
 let storageColumnsEnsured = false;
 let nasSharesTableEnsured = false;
+let securityAndAlertTablesEnsured = false;
 
 async function ensurePhotoStorageColumns(db: D1Database): Promise<void> {
   if (storageColumnsEnsured) return;
@@ -116,6 +134,229 @@ async function ensureNasSharesTable(db: D1Database): Promise<void> {
   } catch {
     // Table may already exist in D1
   }
+}
+
+async function ensureSecurityAndAlertTables(db: D1Database): Promise<void> {
+  if (securityAndAlertTablesEnsured) return;
+  try {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS rate_limits (
+          bucket_key TEXT PRIMARY KEY,
+          hits INTEGER NOT NULL DEFAULT 1,
+          window_start INTEGER NOT NULL
+        )`
+      )
+      .run();
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS nas_alert_log (
+          id TEXT PRIMARY KEY,
+          code TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          title TEXT NOT NULL,
+          message TEXT NOT NULL,
+          email_status TEXT NOT NULL DEFAULT 'not_configured',
+          created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`
+      )
+      .run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_nas_alert_log_code_time ON nas_alert_log(code, created_at DESC)').run();
+    securityAndAlertTablesEnsured = true;
+  } catch {
+    // Ignore if already created
+  }
+}
+
+function getClientIp(request: Request): string {
+  return extractClientIpFromHeaders((name) => request.headers.get(name));
+}
+
+async function checkRateLimit(
+  db: D1Database,
+  bucketKey: string,
+  maxHits: number,
+  windowSeconds: number
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  await ensureSecurityAndAlertTables(db);
+  const nowSec = Math.floor(Date.now() / 1000);
+  try {
+    const existing = await db
+      .prepare('SELECT hits, window_start FROM rate_limits WHERE bucket_key = ?')
+      .bind(bucketKey)
+      .first<{ hits: number; window_start: number }>();
+
+    if (!existing || nowSec - Number(existing.window_start) >= windowSeconds) {
+      await db
+        .prepare(
+          `INSERT INTO rate_limits (bucket_key, hits, window_start) VALUES (?, 1, ?)
+           ON CONFLICT(bucket_key) DO UPDATE SET hits = 1, window_start = excluded.window_start`
+        )
+        .bind(bucketKey, nowSec)
+        .run();
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+
+    const nextHits = Number(existing.hits) + 1;
+    if (nextHits > maxHits) {
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, windowSeconds - (nowSec - Number(existing.window_start))),
+      };
+    }
+
+    await db.prepare('UPDATE rate_limits SET hits = ? WHERE bucket_key = ?').bind(nextHits, bucketKey).run();
+    return { allowed: true, retryAfterSeconds: 0 };
+  } catch {
+    // Fail open only if D1 rate_limits table cannot be queried
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+async function clearRateLimit(db: D1Database, bucketKey: string): Promise<void> {
+  try {
+    await db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').bind(bucketKey).run();
+  } catch {
+    // ignore
+  }
+}
+
+async function loadNasAlertConfig(env: Env): Promise<NasAlertConfig> {
+  const fallbackEmail = env.BOOKING_NOTIFY_EMAIL?.trim() || DEFAULT_BOOKING_NOTIFY_EMAIL;
+  try {
+    const row = await env.DB.prepare("SELECT value FROM admin_settings WHERE key = 'nas_alert_config'")
+      .first<{ value: string }>();
+    if (row?.value) {
+      return sanitizeNasAlertConfig(JSON.parse(row.value) as Record<string, unknown>, fallbackEmail);
+    }
+  } catch {
+    // ignore
+  }
+  return getDefaultNasAlertConfig(fallbackEmail);
+}
+
+async function saveNasAlertConfig(db: D1Database, config: NasAlertConfig): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO admin_settings (key, value, updated_at) VALUES ('nas_alert_config', ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    )
+    .bind(JSON.stringify(config))
+    .run();
+}
+
+async function fetchRecentAlertLogs(db: D1Database, limit = 15): Promise<NasAlertLogItem[]> {
+  await ensureSecurityAndAlertTables(db);
+  try {
+    const { results } = await db
+      .prepare('SELECT id, code, severity, title, message, email_status, created_at FROM nas_alert_log ORDER BY created_at DESC LIMIT ?')
+      .bind(limit)
+      .all<Record<string, unknown>>();
+    return results.map((r) => ({
+      id: String(r.id),
+      code: String(r.code),
+      severity: (r.severity === 'critical' || r.severity === 'warning' ? r.severity : 'info') as NasAlertLogItem['severity'],
+      title: String(r.title),
+      message: String(r.message),
+      emailStatus: (r.email_status === 'sent' || r.email_status === 'failed' || r.email_status === 'cooldown'
+        ? r.email_status
+        : 'not_configured') as NasAlertLogItem['emailStatus'],
+      createdAt: String(r.created_at),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+async function sendNasAlertEmail(
+  env: Env,
+  recipientEmail: string,
+  payload: { subject: string; text: string; html: string }
+): Promise<'sent' | 'not_configured' | 'failed'> {
+  const apiKey = env.RESEND_API_KEY?.trim();
+  if (!apiKey) return 'not_configured';
+  const fromEmail = env.RESEND_FROM_EMAIL?.trim() || DEFAULT_RESEND_FROM;
+  const safeTo = recipientEmail.replace(/[\r\n]+/g, '').trim();
+  if (!safeTo || !EMAIL_REGEX.test(safeTo)) return 'failed';
+
+  try {
+    const response = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromEmail,
+        to: [safeTo],
+        subject: payload.subject.replace(/[\r\n]+/g, ' ').slice(0, 140),
+        html: payload.html,
+        text: payload.text,
+      }),
+    });
+    return response.ok ? 'sent' : 'failed';
+  } catch {
+    return 'failed';
+  }
+}
+
+async function evaluateAndDispatchNasAlerts(
+  env: Env,
+  health: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['health'],
+  termux: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['termux'],
+  gatewayUrl: string
+): Promise<{
+  alerts: NasActiveAlert[];
+  alertConfig: NasAlertConfig;
+  emailConfigured: boolean;
+  recentAlerts: NasAlertLogItem[];
+  emailedCount: number;
+}> {
+  await ensureSecurityAndAlertTables(env.DB);
+  const alertConfig = await loadNasAlertConfig(env);
+  const alerts = evaluateNasAlerts(health, termux, alertConfig, 'nas');
+  const emailConfigured = Boolean(env.RESEND_API_KEY?.trim());
+  let emailedCount = 0;
+
+  const emailCandidates = alertConfig.enabled ? alerts.filter((a) => a.shouldEmail) : [];
+  if (emailCandidates.length > 0) {
+    const cooldownModifier = `-${Math.max(5, alertConfig.cooldownMinutes)} minutes`;
+    const dueAlerts: NasActiveAlert[] = [];
+    for (const alert of emailCandidates) {
+      const recent = await env.DB.prepare(
+        `SELECT id FROM nas_alert_log
+         WHERE code = ? AND email_status IN ('sent', 'not_configured')
+           AND created_at >= datetime('now', ?)
+         LIMIT 1`
+      )
+        .bind(alert.code, cooldownModifier)
+        .first();
+      if (!recent) dueAlerts.push(alert);
+    }
+
+    if (dueAlerts.length > 0) {
+      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl });
+      const status = await sendNasAlertEmail(env, alertConfig.recipientEmail, emailPayload);
+      if (status === 'sent') emailedCount = dueAlerts.length;
+      for (const alert of dueAlerts) {
+        await env.DB.prepare(
+          `INSERT INTO nas_alert_log (id, code, severity, title, message, email_status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
+        )
+          .bind(randomHex(10), alert.code, alert.severity, alert.title, alert.message, status)
+          .run()
+          .catch(() => {});
+      }
+    }
+  }
+
+  return {
+    alerts,
+    alertConfig,
+    emailConfigured,
+    recentAlerts: await fetchRecentAlertLogs(env.DB, 15),
+    emailedCount,
+  };
 }
 
 const DRIVE_IMAGE_RE = /\.(jpe?g|png|webp|avif|gif|heic|heif)$/i;
@@ -284,6 +525,7 @@ function json(data: unknown, status = 200, extraHeaders: Record<string, string> 
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      ...API_SECURITY_HEADERS,
       ...extraHeaders,
     },
   });
@@ -589,7 +831,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
   try {
     // -----------------------------------------------------------------------
-    // Public NAS Gateway Health Probe (for Offline Resilience Banner)
+    // Public NAS Gateway Health Probe (omits internal root item counts)
     // -----------------------------------------------------------------------
     if (method === 'GET' && pathname === '/nas/health') {
       const health = await checkNasHealth(nasConfig, 4000);
@@ -598,8 +840,35 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         nasConnected: health.nasConnected,
         status: health.status,
         latencyMs: health.latencyMs,
-        itemsInRoot: health.itemsInRoot,
         mode: 'nas',
+      });
+    }
+
+    // -----------------------------------------------------------------------
+    // Optional 24/7 Termux Watchdog Alert Trigger (authenticated via NAS_API_KEY)
+    // -----------------------------------------------------------------------
+    if (method === 'POST' && pathname === '/nas/watchdog') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY is not configured.' }, 503);
+      }
+      const auth = request.headers.get('Authorization') || '';
+      const m = auth.match(/^Bearer\s+(.+)$/i);
+      const bearer = m ? m[1].trim() : '';
+      if (!bearer || !constantTimeEqual(bearer, nasConfig.apiKey)) {
+        return json({ error: 'Unauthorized' }, 401);
+      }
+      const rl = await checkRateLimit(env.DB, `watchdog:${getClientIp(request)}`, 30, 600);
+      if (!rl.allowed) {
+        return json({ error: 'Too many watchdog checks' }, 429, { 'Retry-After': String(rl.retryAfterSeconds) });
+      }
+      const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
+      const alertState = await evaluateAndDispatchNasAlerts(env, health, termux, nasConfig.gatewayUrl);
+      return json({
+        ok: true,
+        online: health.online && health.nasConnected,
+        activeAlertCount: alertState.alerts.length,
+        emailedCount: alertState.emailedCount,
+        checkedAt: new Date().toISOString(),
       });
     }
 
@@ -630,6 +899,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (!(file instanceof Blob) || file.size === 0) {
         return json({ error: 'Missing or empty file field' }, 400);
       }
+      if (file.size > MAX_STUDIO_UPLOAD_BYTES) {
+        return json({ error: 'File exceeds the 95 MB upload ceiling.' }, 413);
+      }
 
       const safeFolder = validateNasUploadFolder(rawFolder);
       if (!safeFolder) {
@@ -638,6 +910,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       const fallbackName = file instanceof File && file.name ? file.name : 'photo.jpg';
       const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+      const magicCheck = await verifyMediaMagicBytes(file, safeFilename, 'image-only');
+      if (!magicCheck.ok) {
+        return json({ error: magicCheck.reason || 'Invalid image file signature' }, 400);
+      }
 
       try {
         const uploaded = await uploadFileToNas(nasConfig, {
@@ -771,6 +1047,15 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     const pinVerifyMatch = pathname.match(/^\/galleries\/([a-z0-9-]+)\/verify-pin$/);
     if (method === 'POST' && pinVerifyMatch) {
       const slug = pinVerifyMatch[1];
+      const bucket = `gpin:${getClientIp(request)}:${slug}`;
+      const rl = await checkRateLimit(env.DB, bucket, 8, 900);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Too many PIN attempts. Please wait a few minutes before trying again.' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSeconds) }
+        );
+      }
       const body = (await request.json().catch(() => ({}))) as { pin?: string };
       const pin = String(body.pin || '').trim();
       const gallery = await env.DB.prepare('SELECT id, access_pin_hash FROM galleries WHERE slug = ?')
@@ -782,6 +1067,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const ok = await verifySecret(pin, gallery.access_pin_hash);
       if (!ok) return json({ error: 'Incorrect access PIN' }, 401);
 
+      await clearRateLimit(env.DB, bucket);
       const pinToken = await signJwt({ role: 'gallery_pin', galleryId: gallery.id }, env, 60 * 60 * 24);
       return json({ verified: true, pinToken });
     }
@@ -918,7 +1204,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // -----------------------------------------------------------------------
-    // Photo Reaction (Like / Dislike — Mutually Exclusive per Session)
+    // Photo Reaction (Like / Dislike — Enforces parent gallery PIN when set)
     // -----------------------------------------------------------------------
     const reactionMatch = pathname.match(/^\/photos\/([a-zA-Z0-9_-]+)\/reaction$/);
     if (method === 'POST' && reactionMatch) {
@@ -927,8 +1213,26 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const sessionId = String(body.sessionId || '').trim().slice(0, 80);
       if (!sessionId) return json({ error: 'Missing sessionId' }, 400);
 
-      const exists = await env.DB.prepare('SELECT id FROM photos WHERE id = ?').bind(photoId).first();
-      if (!exists) return json({ error: 'Photo not found' }, 404);
+      const photoRow = await env.DB.prepare(
+        `SELECT p.id, p.gallery_id, g.access_pin_hash
+         FROM photos p INNER JOIN galleries g ON g.id = p.gallery_id
+         WHERE p.id = ?`
+      )
+        .bind(photoId)
+        .first<{ id: string; gallery_id: string; access_pin_hash: string | null }>();
+      if (!photoRow) return json({ error: 'Photo not found' }, 404);
+
+      if (photoRow.access_pin_hash) {
+        let unlocked = await isAdminAuthenticated(request, env);
+        const pinTok = (request.headers.get('X-Gallery-Pin-Token') || '').trim();
+        if (!unlocked && pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'gallery_pin' && decoded.galleryId === photoRow.gallery_id) {
+            unlocked = true;
+          }
+        }
+        if (!unlocked) return json({ error: 'Gallery access PIN required' }, 401);
+      }
 
       if (body.reaction === 'like' || body.reaction === 'dislike') {
         await env.DB.prepare(
@@ -962,10 +1266,16 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     // -----------------------------------------------------------------------
-    // Named Photo Comments
+    // Named Photo Comments (Rate-Limited + Enforces parent gallery PIN when set)
     // -----------------------------------------------------------------------
     const commentMatch = pathname.match(/^\/photos\/([a-zA-Z0-9_-]+)\/comments$/);
     if (method === 'POST' && commentMatch) {
+      const rl = await checkRateLimit(env.DB, `comment:${getClientIp(request)}`, 20, 900);
+      if (!rl.allowed) {
+        return json({ error: 'Too many comments submitted. Please wait a moment.' }, 429, {
+          'Retry-After': String(rl.retryAfterSeconds),
+        });
+      }
       const photoId = commentMatch[1];
       const body = (await request.json().catch(() => ({}))) as { authorName?: string; body?: string };
       const authorName = String(body.authorName || '').trim().slice(0, 80);
@@ -974,8 +1284,26 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         return json({ error: 'Name and comment text are required' }, 400);
       }
 
-      const exists = await env.DB.prepare('SELECT id FROM photos WHERE id = ?').bind(photoId).first();
-      if (!exists) return json({ error: 'Photo not found' }, 404);
+      const photoRow = await env.DB.prepare(
+        `SELECT p.id, p.gallery_id, g.access_pin_hash
+         FROM photos p INNER JOIN galleries g ON g.id = p.gallery_id
+         WHERE p.id = ?`
+      )
+        .bind(photoId)
+        .first<{ id: string; gallery_id: string; access_pin_hash: string | null }>();
+      if (!photoRow) return json({ error: 'Photo not found' }, 404);
+
+      if (photoRow.access_pin_hash) {
+        let unlocked = await isAdminAuthenticated(request, env);
+        const pinTok = (request.headers.get('X-Gallery-Pin-Token') || '').trim();
+        if (!unlocked && pinTok) {
+          const decoded = await verifyJwt(pinTok, env);
+          if (decoded && decoded.role === 'gallery_pin' && decoded.galleryId === photoRow.gallery_id) {
+            unlocked = true;
+          }
+        }
+        if (!unlocked) return json({ error: 'Gallery access PIN required' }, 401);
+      }
 
       const id = randomHex(12);
       const createdAt = new Date().toISOString();
@@ -1057,14 +1385,20 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           );
         }
 
+        const safeStream = resolveSafeStreamHeaders({
+          upstreamContentType: upstream.headers.get('content-type'),
+          filename: safeFilename,
+          fallbackMime: guessMediaMime(safeFilename),
+          forceDownload: !inlineView,
+        });
         const headers = new Headers();
-        headers.set('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+        headers.set('Content-Type', safeStream.contentType);
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+        headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
         const contentLength = upstream.headers.get('content-length');
         if (contentLength) headers.set('Content-Length', contentLength);
-        headers.set(
-          'Content-Disposition',
-          `${inlineView ? 'inline' : 'attachment'}; filename="${safeFilename}"`
-        );
+        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${safeFilename}"`);
         headers.set('Cache-Control', 'private, max-age=300');
 
         return new Response(upstream.body, {
@@ -1173,8 +1507,16 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       });
     }
 
-    // Public Booking Inquiry Submission
+    // Public Booking Inquiry Submission (Rate-Limited)
     if (method === 'POST' && pathname === '/bookings') {
+      const rl = await checkRateLimit(env.DB, `booking:${getClientIp(request)}`, 4, 3600);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Too many booking inquiries submitted from your network. Please try again later.' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSeconds) }
+        );
+      }
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       if (typeof body.website === 'string' && body.website.trim().length > 0) {
         return json({ id: randomHex(8), emailStatus: 'not_configured' }, 201);
@@ -1267,6 +1609,15 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
     if (method === 'POST' && pathname === '/admin/auth/login') {
       if (!verifyCsrfHeader(request)) return json({ error: 'Invalid request origin' }, 403);
+      const bucket = `admin_login:${getClientIp(request)}`;
+      const rl = await checkRateLimit(env.DB, bucket, 6, 900);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Too many sign-in attempts. Please wait 15 minutes before trying again.' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSeconds) }
+        );
+      }
       const body = (await request.json().catch(() => ({}))) as { password?: string };
       const candidate = String(body.password || '');
 
@@ -1285,6 +1636,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       if (!valid) return json({ error: 'Invalid admin password' }, 401);
 
+      await clearRateLimit(env.DB, bucket);
       const jwt = await signJwt({ role: 'admin' }, env);
       return json({ authenticated: true, sessionToken: jwt }, 200, {
         'Set-Cookie': buildAdminCookie(jwt, 60 * 60 * 24 * 7),
@@ -1304,6 +1656,15 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (method === 'POST' && sharePinVerifyMatch) {
       await ensureNasSharesTable(env.DB);
       const token = sharePinVerifyMatch[1];
+      const bucket = `spin:${getClientIp(request)}:${token}`;
+      const rl = await checkRateLimit(env.DB, bucket, 8, 900);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Too many PIN attempts. Please wait a few minutes before trying again.' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSeconds) }
+        );
+      }
       const body = (await request.json().catch(() => ({}))) as { pin?: string };
       const pin = String(body.pin || '').trim();
       const share = await env.DB.prepare('SELECT id, access_pin_hash, expires_at FROM nas_shares WHERE token = ?')
@@ -1315,6 +1676,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       const ok = await verifySecret(pin, String(share.access_pin_hash));
       if (!ok) return json({ error: 'Incorrect event PIN' }, 401);
+      await clearRateLimit(env.DB, bucket);
       const pinToken = await signJwt({ role: 'share_pin', shareId: String(share.id) }, env, 60 * 60 * 24);
       return json({ verified: true, pinToken });
     }
@@ -1367,15 +1729,18 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           );
         }
 
+        const safeStream = resolveSafeStreamHeaders({
+          upstreamContentType: upstream.headers.get('content-type'),
+          filename: safeName,
+          fallbackMime: guessMediaMime(safeName),
+          forceDownload: download,
+        });
         const headers = new Headers();
-        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
-        const safeCt =
-          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
-            ? upstreamCt
-            : guessMediaMime(safeName);
-        headers.set('Content-Type', safeCt);
+        headers.set('Content-Type', safeStream.contentType);
         headers.set('X-Content-Type-Options', 'nosniff');
-        headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+        headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
         headers.set('Cache-Control', 'private, max-age=300');
         const contentLength = upstream.headers.get('content-length');
         if (contentLength) headers.set('Content-Length', contentLength);
@@ -1397,6 +1762,12 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (method === 'POST' && shareFoldersMatch) {
       await ensureNasSharesTable(env.DB);
       const token = shareFoldersMatch[1];
+      const rl = await checkRateLimit(env.DB, `sfolder:${getClientIp(request)}:${token}`, 10, 3600);
+      if (!rl.allowed) {
+        return json({ error: 'Too many folders created. Please wait before creating another.' }, 429, {
+          'Retry-After': String(rl.retryAfterSeconds),
+        });
+      }
       const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
         .bind(token)
         .first<Record<string, unknown>>();
@@ -1428,6 +1799,12 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const targetFolder = resolvePathWithinRoot(String(share.root_path), safeName);
       if (!targetFolder) return json({ error: 'Invalid folder name' }, 400);
 
+      const existingRoot = await listNasFolder(nasConfig, String(share.root_path)).catch(() => []);
+      const existingDirs = existingRoot.filter((e) => e.isDirectory);
+      if (existingDirs.length >= 50 && !existingDirs.some((d) => d.name === safeName)) {
+        return json({ error: 'Maximum number of guest upload folders reached for this event.' }, 403);
+      }
+
       try {
         await createNasFolder(nasConfig, targetFolder);
         return json({ subPath: safeName, name: safeName }, 201);
@@ -1444,6 +1821,14 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (method === 'POST' && shareUploadMatch) {
       await ensureNasSharesTable(env.DB);
       const token = shareUploadMatch[1];
+      const rl = await checkRateLimit(env.DB, `supload:${getClientIp(request)}:${token}`, 40, 900);
+      if (!rl.allowed) {
+        return json(
+          { error: 'Upload rate limit reached. Please wait a few minutes and try again.' },
+          429,
+          { 'Retry-After': String(rl.retryAfterSeconds) }
+        );
+      }
       const share = await env.DB.prepare('SELECT * FROM nas_shares WHERE token = ?')
         .bind(token)
         .first<Record<string, unknown>>();
@@ -1491,6 +1876,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           { error: 'Only photos (JPG, PNG, WebP, GIF, HEIC) and videos (MP4, MOV, M4V, WebM) can be uploaded.' },
           400
         );
+      }
+      const magicCheck = await verifyMediaMagicBytes(file, safeOrigName, 'image-or-video');
+      if (!magicCheck.ok) {
+        return json({ error: magicCheck.reason || 'File failed security signature verification.' }, 400);
       }
 
       const maxFileMb = Math.min(95, Math.max(1, Number(share.max_file_mb || 50)));
@@ -1707,15 +2096,18 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           );
         }
 
+        const safeStream = resolveSafeStreamHeaders({
+          upstreamContentType: upstream.headers.get('content-type'),
+          filename: safeName,
+          fallbackMime: guessMediaMime(safeName),
+          forceDownload: download,
+        });
         const headers = new Headers();
-        const upstreamCt = (upstream.headers.get('content-type') || '').toLowerCase();
-        const safeCt =
-          upstreamCt && upstreamCt !== 'application/octet-stream' && !upstreamCt.includes('html') && !upstreamCt.includes('svg')
-            ? upstreamCt
-            : guessMediaMime(safeName);
-        headers.set('Content-Type', safeCt);
+        headers.set('Content-Type', safeStream.contentType);
         headers.set('X-Content-Type-Options', 'nosniff');
-        headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
+        headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+        headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
         headers.set('Cache-Control', 'private, max-age=120');
         const contentLength = upstream.headers.get('content-length');
         if (contentLength) headers.set('Content-Length', contentLength);
@@ -1742,12 +2134,13 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
     }
 
-    // Admin NAS & Termux Phone Telemetry Probe
+    // Admin NAS & Termux Phone Telemetry Probe + Automated Alert Engine
     if (method === 'GET' && pathname === '/admin/nas/telemetry') {
       const [{ health, termux }, storage] = await Promise.all([
         probeNasAndTermuxTelemetry(nasConfig),
         computeStorageBreakdown(env.DB),
       ]);
+      const alertState = await evaluateAndDispatchNasAlerts(env, health, termux, nasConfig.gatewayUrl);
 
       return json({
         gatewayUrl: nasConfig.gatewayUrl,
@@ -1757,7 +2150,61 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         health,
         termux,
         storage,
+        alerts: alertState.alerts,
+        alertConfig: alertState.alertConfig,
+        emailConfigured: alertState.emailConfigured,
+        recentAlerts: alertState.recentAlerts,
         checkedAt: new Date().toISOString(),
+      });
+    }
+
+    if (method === 'PATCH' && pathname === '/admin/nas/alerts/config') {
+      const fallbackEmail = env.BOOKING_NOTIFY_EMAIL?.trim() || DEFAULT_BOOKING_NOTIFY_EMAIL;
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const current = await loadNasAlertConfig(env);
+      const merged = sanitizeNasAlertConfig({ ...current, ...body }, fallbackEmail);
+      await saveNasAlertConfig(env.DB, merged);
+      return json({
+        alertConfig: merged,
+        emailConfigured: Boolean(env.RESEND_API_KEY?.trim()),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/alerts/test') {
+      await ensureSecurityAndAlertTables(env.DB);
+      const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
+      const alertConfig = await loadNasAlertConfig(env);
+      const testAlerts: NasActiveAlert[] = [
+        {
+          code: 'battery_low_unplugged',
+          severity: 'warning',
+          title: 'Test Notification — Termux & NAS Alerting Active',
+          message: `Warnings will email ${alertConfig.recipientEmail} when the phone is unplugged below ${alertConfig.lowBatteryPercent}%, temperature exceeds ${alertConfig.tempWarningC}°C, or the NAS goes offline.`,
+          metricValue: 'Test Check',
+          thresholdLabel: 'Manual test',
+          shouldEmail: true,
+        },
+      ];
+      const payload = buildNasAlertEmail({
+        alerts: testAlerts,
+        health,
+        termux,
+        gatewayUrl: nasConfig.gatewayUrl,
+        isTest: true,
+      });
+      const emailStatus = await sendNasAlertEmail(env, alertConfig.recipientEmail, payload);
+      await env.DB.prepare(
+        `INSERT INTO nas_alert_log (id, code, severity, title, message, email_status, created_at)
+         VALUES (?, 'test_alert', 'info', ?, ?, ?, datetime('now'))`
+      )
+        .bind(randomHex(10), 'Test Alert Email', `Sent to ${alertConfig.recipientEmail}`, emailStatus)
+        .run()
+        .catch(() => {});
+
+      return json({
+        emailStatus,
+        recipientEmail: alertConfig.recipientEmail,
+        recentAlerts: await fetchRecentAlertLogs(env.DB, 15),
       });
     }
 
@@ -2638,6 +3085,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       const fallbackName = file instanceof File && file.name ? file.name : 'file.bin';
       const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
+      const driveCheck = await validateAdminDriveUpload(file, safeFilename);
+      if (!driveCheck.ok) {
+        return json({ error: driveCheck.reason || 'Blocked file type or signature' }, 400);
+      }
 
       try {
         const uploaded = await uploadFileToNas(nasConfig, {
@@ -2716,6 +3167,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const rootPath = normalizeNasRelativePath(String(body.rootPath || ''), false);
       if (!rootPath) return json({ error: 'Choose a valid NAS folder path to share (e.g. drive/summer-bbq)' }, 400);
+      if (rootPath.split('/').includes('originals')) {
+        return json({ error: 'Protected client /originals folders cannot be shared via public event links.' }, 403);
+      }
 
       const title = String(body.title || rootPath.split('/').pop() || 'Shared Event')
         .trim()
@@ -2817,8 +3271,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     }
 
     return json({ error: 'Not found' }, 404);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    return json({ error: message }, 500);
+  } catch {
+    return json({ error: 'Internal server error' }, 500);
   }
 };
