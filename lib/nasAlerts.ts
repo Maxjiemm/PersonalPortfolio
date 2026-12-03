@@ -53,19 +53,35 @@ export interface NasAlertLogItem {
   createdAt: string;
 }
 
+export interface BatteryDischargeSample {
+  tMs: number;
+  pct: number;
+}
+
+export interface BatteryDischargeHistoryPoint {
+  tMs: number;
+  ratePctPerHour: number;
+  batteryPct: number;
+  sampleCount: number;
+  sessionStartedAtMs: number;
+}
+
 export interface BatteryDrainState {
   startedAtMs: number;
   startPct: number;
   lastAtMs: number;
   lastPct: number;
   lastRatePctPerHour: number | null;
+  samples: BatteryDischargeSample[];
+  history: BatteryDischargeHistoryPoint[];
 }
 
 export interface BatteryEstimate {
   remainingMinutes: number;
   estimatedEmptyAt: string;
   drainRatePctPerHour: number;
-  source: 'measured' | 'learned' | 'baseline';
+  source: 'huber' | 'learned' | 'baseline';
+  sampleCount: number;
   sampleMinutes: number;
   unpluggedSince: string | null;
 }
@@ -182,6 +198,130 @@ export function getPeakTemperatureC(termux: TermuxSystemMetrics): { celsius: num
   return peak;
 }
 
+const MAX_DISCHARGE_SAMPLES = 120;
+const MAX_DISCHARGE_HISTORY_POINTS = 200;
+const MIN_SAMPLE_INTERVAL_MS = 30_000; // avoid packing duplicate 10s polls at the same %
+const MIN_HISTORY_INTERVAL_MS = 5 * 60_000; // cap repeated history points at same %/rate to every 5m
+const SESSION_GAP_RESET_MS = 4 * 3_600_000; // reset session if offline/unseen > 4h (may have died or charged)
+const HUBER_EPSILON = 1.35; // standard Huber tuning constant (95% Gaussian efficiency, robust to outliers)
+const HUBER_MAX_ITERS = 25;
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Fits a robust Huber linear regression (IRLS M-estimator) to discharging-only
+ * battery samples: pct(t) = intercept + slope * hoursElapsed.
+ *
+ * Returns the positive decay rate (% per hour) = -slope, or null if insufficient
+ * discharging observations exist. Outliers from brief CPU spikes or sensor jitter
+ * are smoothly down-weighted via Huber loss instead of skewing the decay curve.
+ */
+export function fitHuberDecayRate(samples: BatteryDischargeSample[]): number | null {
+  if (samples.length < 2) return null;
+
+  const t0 = samples[0].tMs;
+  const tLast = samples[samples.length - 1].tMs;
+  const spanMs = tLast - t0;
+  if (spanMs < 60_000) return null; // require at least 1 minute of discharging span
+
+  let minPct = Infinity;
+  let maxPct = -Infinity;
+  const xs: number[] = [];
+  const ys: number[] = [];
+
+  for (const s of samples) {
+    // Defensive guard: never allow dead (<= 1%) or invalid samples into the fit
+    if (!Number.isFinite(s.tMs) || !Number.isFinite(s.pct) || s.pct <= 1 || s.pct > 100) continue;
+    const x = (s.tMs - t0) / 3_600_000; // elapsed hours
+    xs.push(x);
+    ys.push(s.pct);
+    if (s.pct < minPct) minPct = s.pct;
+    if (s.pct > maxPct) maxPct = s.pct;
+  }
+
+  const n = xs.length;
+  if (n < 2 || maxPct - minPct < 1) return null;
+
+  // Step 1: Initial Ordinary Least Squares (OLS) fit
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i++) {
+    sumX += xs[i];
+    sumY += ys[i];
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+
+  let sxx = 0;
+  let sxy = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - meanX;
+    sxx += dx * dx;
+    sxy += dx * (ys[i] - meanY);
+  }
+  if (sxx <= 1e-12) return null;
+
+  let slope = sxy / sxx;
+  let intercept = meanY - slope * meanX;
+
+  // Step 2: Iteratively Reweighted Least Squares (IRLS) with Huber weights (when n >= 3)
+  if (n >= 3) {
+    const weights = new Array<number>(n).fill(1);
+    const absResiduals = new Array<number>(n);
+
+    for (let iter = 0; iter < HUBER_MAX_ITERS; iter++) {
+      for (let i = 0; i < n; i++) {
+        absResiduals[i] = Math.abs(ys[i] - (intercept + slope * xs[i]));
+      }
+
+      // Robust MAD scale floored at 0.5% to account for Android's 1% integer battery quantization
+      const madScale = Math.max(0.5, 1.4826 * median(absResiduals));
+      const delta = HUBER_EPSILON * madScale;
+
+      let sumW = 0;
+      let sumWX = 0;
+      let sumWY = 0;
+      for (let i = 0; i < n; i++) {
+        const r = absResiduals[i];
+        const w = r <= delta ? 1 : delta / r;
+        weights[i] = w;
+        sumW += w;
+        sumWX += w * xs[i];
+        sumWY += w * ys[i];
+      }
+      if (sumW <= 1e-12) break;
+
+      const wMeanX = sumWX / sumW;
+      const wMeanY = sumWY / sumW;
+      let wSxx = 0;
+      let wSxy = 0;
+      for (let i = 0; i < n; i++) {
+        const dx = xs[i] - wMeanX;
+        wSxx += weights[i] * dx * dx;
+        wSxy += weights[i] * dx * (ys[i] - wMeanY);
+      }
+      if (wSxx <= 1e-12) break;
+
+      const nextSlope = wSxy / wSxx;
+      const nextIntercept = wMeanY - nextSlope * wMeanX;
+      const converged = Math.abs(nextSlope - slope) < 1e-5 && Math.abs(nextIntercept - intercept) < 1e-4;
+      slope = nextSlope;
+      intercept = nextIntercept;
+      if (converged) break;
+    }
+  }
+
+  // Discharge slope must be strictly negative (positive decay rate)
+  const decayRate = -slope;
+  if (!Number.isFinite(decayRate) || decayRate <= 0.1) return null;
+  return Math.min(80, Math.max(0.8, decayRate));
+}
+
 export function sanitizeBatteryDrainState(raw: unknown): BatteryDrainState | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -198,18 +338,78 @@ export function sanitizeBatteryDrainState(raw: unknown): BatteryDrainState | nul
   if (!Number.isFinite(startedAtMs) || !Number.isFinite(startPct) || !Number.isFinite(lastAtMs) || !Number.isFinite(lastPct)) {
     return null;
   }
-  return { startedAtMs, startPct, lastAtMs, lastPct, lastRatePctPerHour };
+
+  const samples: BatteryDischargeSample[] = [];
+  if (Array.isArray(obj.samples)) {
+    for (const item of obj.samples) {
+      if (!item || typeof item !== 'object') continue;
+      const s = item as Record<string, unknown>;
+      const tMs = Number(s.tMs);
+      const pct = Number(s.pct);
+      // Strictly keep only valid alive (> 1%) discharging samples in chronological order
+      if (Number.isFinite(tMs) && tMs > 0 && Number.isFinite(pct) && pct > 1 && pct <= 100) {
+        if (samples.length === 0 || tMs >= samples[samples.length - 1].tMs) {
+          samples.push({ tMs, pct });
+        }
+      }
+    }
+  }
+
+  const history: BatteryDischargeHistoryPoint[] = [];
+  if (Array.isArray(obj.history)) {
+    for (const item of obj.history) {
+      if (!item || typeof item !== 'object') continue;
+      const h = item as Record<string, unknown>;
+      const tMs = Number(h.tMs);
+      const ratePctPerHour = Number(h.ratePctPerHour);
+      const batteryPct = Number(h.batteryPct);
+      const sampleCount = Number(h.sampleCount);
+      const sessionStartedAtMs = Number(h.sessionStartedAtMs);
+      if (
+        Number.isFinite(tMs) &&
+        tMs > 0 &&
+        Number.isFinite(ratePctPerHour) &&
+        ratePctPerHour > 0 &&
+        ratePctPerHour <= 80 &&
+        Number.isFinite(batteryPct) &&
+        batteryPct > 1 &&
+        batteryPct <= 100
+      ) {
+        if (history.length === 0 || tMs >= history[history.length - 1].tMs) {
+          history.push({
+            tMs,
+            ratePctPerHour: Math.round(ratePctPerHour * 10) / 10,
+            batteryPct: Math.round(batteryPct),
+            sampleCount: Number.isFinite(sampleCount) && sampleCount >= 2 ? Math.round(sampleCount) : 2,
+            sessionStartedAtMs: Number.isFinite(sessionStartedAtMs) && sessionStartedAtMs > 0 ? sessionStartedAtMs : tMs,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    startedAtMs,
+    startPct,
+    lastAtMs,
+    lastPct,
+    lastRatePctPerHour,
+    samples: samples.slice(-MAX_DISCHARGE_SAMPLES),
+    history: history.slice(-MAX_DISCHARGE_HISTORY_POINTS),
+  };
 }
 
 /**
- * Tracks live battery discharge rate across probes and estimates how long until
- * the unplugged Termux bridge phone dies (plus exact ISO timestamp).
+ * Tracks live discharging-only battery samples and predicts time-to-empty via
+ * Huber regression. Strictly ignores charging, unknown, offline, and dead (<= 1%)
+ * readings so non-discharge periods never contaminate decay predictions.
  */
 export function updateBatteryDrainStateAndEstimate(
   prev: BatteryDrainState | null,
   termux: TermuxSystemMetrics,
   nowMs = Date.now()
 ): { nextState: BatteryDrainState | null; estimate: BatteryEstimate | null; stateChanged: boolean } {
+  // 1. Offline / missing telemetry -> never touch or contaminate discharge samples
   if (!termux.available || !termux.battery) {
     return { nextState: prev, estimate: null, stateChanged: false };
   }
@@ -221,9 +421,13 @@ export function updateBatteryDrainStateAndEstimate(
 
   const charging = isPhoneCharging(termux.battery);
 
-  // If plugged in / charging, clear the active unplug session while retaining learned drain rate
+  const preservedHistory = prev?.history ?? [];
+
+  // 2. Charging, full, or unknown power state -> clear active discharging buffer
+  //    while preserving learned Huber rate & historical discharging curve
   if (charging !== false) {
-    if (!prev || prev.startedAtMs === 0) {
+    const hasActiveSession = Boolean(prev && (prev.startedAtMs > 0 || prev.samples.length > 0));
+    if (!hasActiveSession) {
       return { nextState: prev, estimate: null, stateChanged: false };
     }
     const cleared: BatteryDrainState = {
@@ -231,62 +435,142 @@ export function updateBatteryDrainStateAndEstimate(
       startPct: pct,
       lastAtMs: nowMs,
       lastPct: pct,
-      lastRatePctPerHour: prev.lastRatePctPerHour,
+      lastRatePctPerHour: prev?.lastRatePctPerHour ?? null,
+      samples: [],
+      history: preservedHistory,
     };
     return { nextState: cleared, estimate: null, stateChanged: true };
   }
 
-  // Phone is actively unplugged (discharging)
   const clampedPct = Math.max(0, Math.min(100, pct));
-  const sessionBroken =
-    !prev ||
-    prev.startedAtMs <= 0 ||
-    clampedPct > prev.startPct + 1 ||
-    clampedPct > prev.lastPct + 2 ||
-    nowMs - prev.lastAtMs > 12 * 3_600_000;
 
-  let nextState: BatteryDrainState;
-  if (sessionBroken) {
-    nextState = {
-      startedAtMs: nowMs,
+  // 3. Dead / shutting down (<= 1%) -> NEVER record into discharge regression samples or history
+  //    so 0%/1% flatlines or shutdown artifacts never pull the Huber slope flat.
+  if (clampedPct <= 1) {
+    const hasActiveSession = Boolean(prev && (prev.startedAtMs > 0 || prev.samples.length > 0));
+    const cleared: BatteryDrainState = {
+      startedAtMs: 0,
       startPct: clampedPct,
       lastAtMs: nowMs,
       lastPct: clampedPct,
       lastRatePctPerHour: prev?.lastRatePctPerHour ?? null,
+      samples: [],
+      history: preservedHistory,
     };
-  } else {
-    nextState = {
-      startedAtMs: prev.startedAtMs,
-      startPct: prev.startPct,
-      lastAtMs: nowMs,
-      lastPct: clampedPct,
-      lastRatePctPerHour: prev.lastRatePctPerHour,
+    return {
+      nextState: hasActiveSession ? cleared : prev,
+      estimate: null,
+      stateChanged: hasActiveSession,
     };
   }
 
-  const elapsedMs = Math.max(0, nowMs - nextState.startedAtMs);
+  // 4. Active discharging with alive battery (2%..100%)
+  //    Break & reset the sample buffer if the battery jumped upward (missed charging period)
+  //    or if we lost contact for > 4h (phone could have died or been charged in between).
+  const prevSamples = prev?.samples ?? [];
+  const lastSample = prevSamples.length > 0 ? prevSamples[prevSamples.length - 1] : null;
+  const sessionBroken =
+    !prev ||
+    prev.startedAtMs <= 0 ||
+    prevSamples.length === 0 ||
+    clampedPct > prev.startPct + 1 ||
+    (lastSample !== null && clampedPct > lastSample.pct + 1) ||
+    nowMs - prev.lastAtMs > SESSION_GAP_RESET_MS;
+
+  let samples: BatteryDischargeSample[];
+  let startedAtMs: number;
+  let startPct: number;
+  let appended = false;
+
+  if (sessionBroken) {
+    startedAtMs = nowMs;
+    startPct = clampedPct;
+    samples = [{ tMs: nowMs, pct: clampedPct }];
+    appended = true;
+  } else {
+    startedAtMs = prev.startedAtMs;
+    startPct = prev.startPct;
+    samples = [...prevSamples];
+    const shouldAppend =
+      !lastSample ||
+      clampedPct !== lastSample.pct ||
+      nowMs - lastSample.tMs >= MIN_SAMPLE_INTERVAL_MS;
+    if (shouldAppend) {
+      // Guard monotonic clock
+      const sampleTime = lastSample && nowMs <= lastSample.tMs ? lastSample.tMs + 1 : nowMs;
+      samples.push({ tMs: sampleTime, pct: clampedPct });
+      if (samples.length > MAX_DISCHARGE_SAMPLES) {
+        samples = samples.slice(-MAX_DISCHARGE_SAMPLES);
+      }
+      appended = true;
+    }
+  }
+
+  let history = [...preservedHistory];
+  const nextState: BatteryDrainState = {
+    startedAtMs,
+    startPct,
+    lastAtMs: nowMs,
+    lastPct: clampedPct,
+    lastRatePctPerHour: prev?.lastRatePctPerHour ?? null,
+    samples,
+    history,
+  };
+
+  const elapsedMs = Math.max(0, nowMs - startedAtMs);
   const sampleMinutes = Math.round(elapsedMs / 60_000);
-  const droppedPct = nextState.startPct - clampedPct;
+  const huberRate = fitHuberDecayRate(samples);
 
   let drainRatePctPerHour: number;
   let source: BatteryEstimate['source'];
+  let historyAppended = false;
 
-  if (droppedPct >= 1 && elapsedMs >= 60_000) {
-    const rawSessionRate = droppedPct / (elapsedMs / 3_600_000);
-    const boundedSessionRate = Math.min(80, Math.max(0.8, rawSessionRate));
-    if (nextState.lastRatePctPerHour && droppedPct < 3) {
-      drainRatePctPerHour = boundedSessionRate * 0.7 + nextState.lastRatePctPerHour * 0.3;
-    } else {
-      drainRatePctPerHour = boundedSessionRate;
+  if (huberRate !== null) {
+    // Only blend lightly with prior Huber rate while fewer than 4 points / < 3% drop
+    const droppedPct = startPct - clampedPct;
+    const blended =
+      nextState.lastRatePctPerHour && (samples.length < 4 || droppedPct < 3)
+        ? huberRate * 0.75 + nextState.lastRatePctPerHour * 0.25
+        : huberRate;
+    drainRatePctPerHour = Math.round(blended * 10) / 10;
+    // Update persistent learned Huber rate once we have a genuine multi-point discharging fit
+    if (samples.length >= 3 && droppedPct >= 2) {
+      nextState.lastRatePctPerHour = drainRatePctPerHour;
+    } else if (!nextState.lastRatePctPerHour) {
+      nextState.lastRatePctPerHour = drainRatePctPerHour;
     }
-    drainRatePctPerHour = Math.round(drainRatePctPerHour * 10) / 10;
-    nextState.lastRatePctPerHour = drainRatePctPerHour;
-    source = 'measured';
+    source = 'huber';
+
+    // Record historical Huber discharge rate point strictly during verified discharging
+    const lastHistory = history.length > 0 ? history[history.length - 1] : null;
+    const roundedPct = Math.round(clampedPct);
+    const shouldLogHistory =
+      !lastHistory ||
+      lastHistory.sessionStartedAtMs !== startedAtMs ||
+      roundedPct !== lastHistory.batteryPct ||
+      Math.abs(drainRatePctPerHour - lastHistory.ratePctPerHour) >= 0.2 ||
+      nowMs - lastHistory.tMs >= MIN_HISTORY_INTERVAL_MS;
+
+    if (shouldLogHistory) {
+      const pointTime = lastHistory && nowMs <= lastHistory.tMs ? lastHistory.tMs + 1 : nowMs;
+      history.push({
+        tMs: pointTime,
+        ratePctPerHour: drainRatePctPerHour,
+        batteryPct: roundedPct,
+        sampleCount: samples.length,
+        sessionStartedAtMs: startedAtMs,
+      });
+      if (history.length > MAX_DISCHARGE_HISTORY_POINTS) {
+        history = history.slice(-MAX_DISCHARGE_HISTORY_POINTS);
+      }
+      nextState.history = history;
+      historyAppended = true;
+    }
   } else if (nextState.lastRatePctPerHour && nextState.lastRatePctPerHour > 0) {
     drainRatePctPerHour = Math.round(nextState.lastRatePctPerHour * 10) / 10;
     source = 'learned';
   } else {
-    // Immediate sensible Android + Termux tunnel baseline until the first 1% drop calibrates it
+    // Initial conservative baseline until discharging drops provide enough points for Huber fit
     const cpuFactor =
       termux.cpuUsagePercent !== null && termux.cpuUsagePercent !== undefined
         ? Math.min(14, Math.max(0, termux.cpuUsagePercent * 0.14))
@@ -295,16 +579,17 @@ export function updateBatteryDrainStateAndEstimate(
     source = 'baseline';
   }
 
-  const remainingHours = clampedPct > 0 ? clampedPct / drainRatePctPerHour : 0;
+  const remainingHours = clampedPct / drainRatePctPerHour;
   const remainingMinutes = Math.max(1, Math.min(72 * 60, Math.round(remainingHours * 60)));
   const estimatedEmptyAt = new Date(nowMs + remainingMinutes * 60_000).toISOString();
 
   const stateChanged =
     sessionBroken ||
+    appended ||
+    historyAppended ||
     !prev ||
     prev.lastPct !== nextState.lastPct ||
-    prev.lastRatePctPerHour !== nextState.lastRatePctPerHour ||
-    nowMs - prev.lastAtMs >= 60_000;
+    prev.lastRatePctPerHour !== nextState.lastRatePctPerHour;
 
   return {
     nextState,
@@ -314,8 +599,9 @@ export function updateBatteryDrainStateAndEstimate(
       estimatedEmptyAt,
       drainRatePctPerHour,
       source,
+      sampleCount: samples.length,
       sampleMinutes,
-      unpluggedSince: nextState.startedAtMs > 0 ? new Date(nextState.startedAtMs).toISOString() : null,
+      unpluggedSince: startedAtMs > 0 ? new Date(startedAtMs).toISOString() : null,
     },
   };
 }

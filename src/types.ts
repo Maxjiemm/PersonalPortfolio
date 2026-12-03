@@ -240,9 +240,18 @@ export interface BatteryEstimate {
   remainingMinutes: number;
   estimatedEmptyAt: string;
   drainRatePctPerHour: number;
-  source: 'measured' | 'learned' | 'baseline';
+  source: 'huber' | 'learned' | 'baseline';
+  sampleCount: number;
   sampleMinutes: number;
   unpluggedSince: string | null;
+}
+
+export interface BatteryDischargeHistoryPoint {
+  tMs: number;
+  ratePctPerHour: number;
+  batteryPct: number;
+  sampleCount: number;
+  sessionStartedAtMs: number;
 }
 
 export interface NasTelemetryResponse {
@@ -254,6 +263,7 @@ export interface NasTelemetryResponse {
   termux: TermuxSystemMetrics;
   storage: Required<StorageBreakdown>;
   batteryEstimate?: BatteryEstimate | null;
+  batteryDischargeHistory?: BatteryDischargeHistoryPoint[];
   alerts?: NasActiveAlert[];
   alertConfig?: NasAlertConfig;
   emailConfigured?: boolean;

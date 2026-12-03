@@ -41,6 +41,7 @@ import {
   sanitizeBatteryDrainState,
   sanitizeNasAlertConfig,
   updateBatteryDrainStateAndEstimate,
+  type BatteryDischargeHistoryPoint,
   type BatteryDrainState,
   type BatteryEstimate,
   type NasActiveAlert,
@@ -339,6 +340,7 @@ async function evaluateAndDispatchNasAlerts(
   gatewayUrl: string
 ): Promise<{
   batteryEstimate: BatteryEstimate | null;
+  batteryDischargeHistory: BatteryDischargeHistoryPoint[];
   alerts: NasActiveAlert[];
   alertConfig: NasAlertConfig;
   emailConfigured: boolean;
@@ -396,6 +398,7 @@ async function evaluateAndDispatchNasAlerts(
 
   return {
     batteryEstimate,
+    batteryDischargeHistory: nextState?.history ?? prevDrainState?.history ?? [],
     alerts,
     alertConfig,
     emailConfigured,
@@ -2196,6 +2199,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         termux,
         storage,
         batteryEstimate: alertState.batteryEstimate,
+        batteryDischargeHistory: alertState.batteryDischargeHistory,
         alerts: alertState.alerts,
         alertConfig: alertState.alertConfig,
         emailConfigured: alertState.emailConfigured,

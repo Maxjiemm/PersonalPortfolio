@@ -40,6 +40,7 @@ import {
   sanitizeBatteryDrainState,
   sanitizeNasAlertConfig,
   updateBatteryDrainStateAndEstimate,
+  type BatteryDischargeHistoryPoint,
   type BatteryDrainState,
   type BatteryEstimate,
   type NasActiveAlert,
@@ -250,6 +251,7 @@ async function evaluateAndDispatchNasAlertsLocal(
   mode: 'nas' | 'local'
 ): Promise<{
   batteryEstimate: BatteryEstimate | null;
+  batteryDischargeHistory: BatteryDischargeHistoryPoint[];
   alerts: NasActiveAlert[];
   alertConfig: NasAlertConfig;
   emailConfigured: boolean;
@@ -302,6 +304,7 @@ async function evaluateAndDispatchNasAlertsLocal(
 
   return {
     batteryEstimate,
+    batteryDischargeHistory: nextState?.history ?? prevDrainState?.history ?? [],
     alerts,
     alertConfig,
     emailConfigured,
@@ -2160,6 +2163,7 @@ async function startServer() {
       termux,
       storage,
       batteryEstimate: alertState.batteryEstimate,
+      batteryDischargeHistory: alertState.batteryDischargeHistory,
       alerts: alertState.alerts,
       alertConfig: alertState.alertConfig,
       emailConfigured: alertState.emailConfigured,

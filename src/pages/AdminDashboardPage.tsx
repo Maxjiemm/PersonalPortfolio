@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Battery,
   FolderOpen,
   HardDrive,
   Images,
@@ -41,13 +42,14 @@ import {
   runGalleryBatchUpload,
   type StagedPhotoItem,
 } from '../components/admin/BatchPhotoQueue';
+import { BatteryDischargeHistoryChart } from '../components/admin/BatteryDischargeHistoryChart';
 import { GalleryAnalyticsView } from '../components/admin/GalleryAnalyticsView';
 import { NasDriveManager } from '../components/admin/NasDriveManager';
 import { PortfolioManager } from '../components/admin/PortfolioManager';
 import { StudioAdminNasBadge } from '../components/admin/StudioAdminNasBadge';
 import { useToast } from '../components/Toast';
 
-type AdminSection = 'galleries' | 'drive' | 'bookings' | 'analytics' | 'portfolio';
+type AdminSection = 'galleries' | 'drive' | 'bookings' | 'analytics' | 'battery' | 'portfolio';
 
 function buildSlugPreview(raw: string): string {
   return raw
@@ -546,6 +548,19 @@ export function AdminDashboardPage() {
 
             <button
               type="button"
+              onClick={() => setSection('battery')}
+              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                section === 'battery'
+                  ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#242429] dark:text-[#F5F3EE]'
+                  : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
+              }`}
+            >
+              <Battery className="h-3.5 w-3.5" />
+              <span>Battery Drain</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSection('portfolio')}
               className={`inline-flex items-center gap-2 rounded-md px-4 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
                 section === 'portfolio'
@@ -699,6 +714,8 @@ export function AdminDashboardPage() {
               void handleSelectGallery(galleryId);
             }}
           />
+        ) : section === 'battery' ? (
+          <BatteryDischargeHistoryChart />
         ) : (
           <PortfolioManager items={overview?.portfolio || []} onRefresh={() => loadOverview()} />
         )}

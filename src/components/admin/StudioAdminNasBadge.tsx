@@ -184,7 +184,7 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
                       isCharging
                         ? 'Phone Battery (Charging)'
                         : isUnplugged && telemetry?.batteryEstimate
-                          ? `Not charging · ~${formatShortDuration(telemetry.batteryEstimate.remainingMinutes)} left (est. empty around ${new Date(telemetry.batteryEstimate.estimatedEmptyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                          ? `Not charging · ~${formatShortDuration(telemetry.batteryEstimate.remainingMinutes)} left (est. empty around ${new Date(telemetry.batteryEstimate.estimatedEmptyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} via ${telemetry.batteryEstimate.source === 'huber' ? `Huber regression, ${telemetry.batteryEstimate.drainRatePctPerHour}%/hr` : `${telemetry.batteryEstimate.drainRatePctPerHour}%/hr est.`})`
                           : isUnplugged
                             ? 'Phone Battery (Not Charging)'
                             : 'Phone Battery'

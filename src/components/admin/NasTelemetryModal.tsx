@@ -52,6 +52,7 @@ import {
 } from '../../lib/api';
 import type { NasActiveAlert, NasAlertConfig, NasAlertLogItem, NasTelemetryResponse } from '../../types';
 import { useToast } from '../Toast';
+import { BatteryDischargeHistoryChart } from './BatteryDischargeHistoryChart';
 
 interface NasTelemetryModalProps {
   open: boolean;
@@ -733,11 +734,11 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                       </p>
                       {chargingState === false && batteryEstimate && (
                         <p className="mt-0.5 font-mono text-[10px] text-[#6E685F] dark:text-[#9A958C]">
-                          {batteryEstimate.source === 'measured'
-                            ? `Unplugged · ${batteryEstimate.drainRatePctPerHour}%/hr live`
+                          {batteryEstimate.source === 'huber'
+                            ? `Huber · ${batteryEstimate.drainRatePctPerHour}%/hr (${batteryEstimate.sampleCount} pts)`
                             : batteryEstimate.source === 'learned'
-                              ? `Unplugged · ~${batteryEstimate.drainRatePctPerHour}%/hr typical`
-                              : 'Unplugged · calibrating drain'}
+                              ? `Huber prior · ~${batteryEstimate.drainRatePctPerHour}%/hr`
+                              : `Unplugged · calibrating Huber (${batteryEstimate.sampleCount} pt${batteryEstimate.sampleCount === 1 ? '' : 's'})`}
                         </p>
                       )}
                     </div>
@@ -1205,13 +1206,12 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                                 ~{formatDurationLeft(batteryEstimate.remainingMinutes)} left · dies ~
                                 {formatDieTime(batteryEstimate.estimatedEmptyAt)}
                                 <span className="block text-[9.5px] font-normal text-[#6E685F] dark:text-[#9A958C]">
-                                  {batteryEstimate.drainRatePctPerHour}%/hr (
-                                  {batteryEstimate.source === 'measured'
-                                    ? 'live measured'
+                                  {batteryEstimate.drainRatePctPerHour}%/hr ·{' '}
+                                  {batteryEstimate.source === 'huber'
+                                    ? `Huber regression (${batteryEstimate.sampleCount} discharge pts)`
                                     : batteryEstimate.source === 'learned'
-                                      ? 'prior drain'
-                                      : 'calibrating'}
-                                  )
+                                      ? 'prior Huber slope'
+                                      : `calibrating Huber (${batteryEstimate.sampleCount} pt${batteryEstimate.sampleCount === 1 ? '' : 's'})`}
                                 </span>
                               </p>
                             )}
@@ -1283,6 +1283,9 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                             </div>
                           </div>
                         )}
+
+                        {/* Historical Huber Battery Discharge Rate Line Chart */}
+                        <BatteryDischargeHistoryChart telemetry={data} compact />
 
                         {/* Optional Host Disk Usage */}
                         {termux.disk && (
