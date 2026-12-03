@@ -37,7 +37,11 @@ import {
   buildNasAlertEmail,
   evaluateNasAlerts,
   getDefaultNasAlertConfig,
+  sanitizeBatteryDrainState,
   sanitizeNasAlertConfig,
+  updateBatteryDrainStateAndEstimate,
+  type BatteryDrainState,
+  type BatteryEstimate,
   type NasActiveAlert,
   type NasAlertConfig,
   type NasAlertLogItem,
@@ -214,12 +218,38 @@ async function sendNasAlertEmailLocal(
   }
 }
 
+function loadBatteryDrainStateLocal(): BatteryDrainState | null {
+  try {
+    const row = db.prepare("SELECT value FROM admin_settings WHERE key = 'nas_battery_drain_state'").get() as
+      | { value: string }
+      | undefined;
+    if (row?.value) {
+      return sanitizeBatteryDrainState(JSON.parse(row.value));
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveBatteryDrainStateLocal(state: BatteryDrainState): void {
+  try {
+    db.prepare(
+      `INSERT INTO admin_settings (key, value, updated_at) VALUES ('nas_battery_drain_state', ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+    ).run(JSON.stringify(state));
+  } catch {
+    // ignore
+  }
+}
+
 async function evaluateAndDispatchNasAlertsLocal(
   health: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['health'],
   termux: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['termux'],
   gatewayUrl: string,
   mode: 'nas' | 'local'
 ): Promise<{
+  batteryEstimate: BatteryEstimate | null;
   alerts: NasActiveAlert[];
   alertConfig: NasAlertConfig;
   emailConfigured: boolean;
@@ -227,7 +257,16 @@ async function evaluateAndDispatchNasAlertsLocal(
   emailedCount: number;
 }> {
   const alertConfig = loadNasAlertConfigLocal();
-  const alerts = evaluateNasAlerts(health, termux, alertConfig, mode);
+  const prevDrainState = loadBatteryDrainStateLocal();
+  const { nextState, estimate: batteryEstimate, stateChanged } = updateBatteryDrainStateAndEstimate(
+    prevDrainState,
+    termux
+  );
+  if (stateChanged && nextState) {
+    saveBatteryDrainStateLocal(nextState);
+  }
+
+  const alerts = evaluateNasAlerts(health, termux, alertConfig, mode, batteryEstimate);
   const emailConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
   let emailedCount = 0;
 
@@ -248,7 +287,7 @@ async function evaluateAndDispatchNasAlertsLocal(
     }
 
     if (dueAlerts.length > 0) {
-      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl });
+      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl, batteryEstimate });
       const status = await sendNasAlertEmailLocal(alertConfig.recipientEmail, emailPayload);
       if (status === 'sent') emailedCount = dueAlerts.length;
       const insertLog = db.prepare(
@@ -262,6 +301,7 @@ async function evaluateAndDispatchNasAlertsLocal(
   }
 
   return {
+    batteryEstimate,
     alerts,
     alertConfig,
     emailConfigured,
@@ -2119,6 +2159,7 @@ async function startServer() {
       health,
       termux,
       storage,
+      batteryEstimate: alertState.batteryEstimate,
       alerts: alertState.alerts,
       alertConfig: alertState.alertConfig,
       emailConfigured: alertState.emailConfigured,
@@ -2142,6 +2183,7 @@ async function startServer() {
     const nasConfig = getCurrentNasConfig();
     const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
     const alertConfig = loadNasAlertConfigLocal();
+    const { estimate: batteryEstimate } = updateBatteryDrainStateAndEstimate(loadBatteryDrainStateLocal(), termux);
     const testAlerts: NasActiveAlert[] = [
       {
         code: 'battery_low_unplugged',
@@ -2158,6 +2200,7 @@ async function startServer() {
       health,
       termux,
       gatewayUrl: nasConfig.gatewayUrl,
+      batteryEstimate,
       isTest: true,
     });
     const emailStatus = await sendNasAlertEmailLocal(alertConfig.recipientEmail, payload);

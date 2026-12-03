@@ -53,6 +53,33 @@ export interface NasAlertLogItem {
   createdAt: string;
 }
 
+export interface BatteryDrainState {
+  startedAtMs: number;
+  startPct: number;
+  lastAtMs: number;
+  lastPct: number;
+  lastRatePctPerHour: number | null;
+}
+
+export interface BatteryEstimate {
+  remainingMinutes: number;
+  estimatedEmptyAt: string;
+  drainRatePctPerHour: number;
+  source: 'measured' | 'learned' | 'baseline';
+  sampleMinutes: number;
+  unpluggedSince: string | null;
+}
+
+export function formatBatteryDuration(totalMinutes: number): string {
+  const mins = Math.max(1, Math.round(totalMinutes));
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const remMins = mins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  return `${remMins}m`;
+}
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const DEFAULT_ALERT_RECIPIENT = 'maxim.klinkhamer@gmail.com';
@@ -155,6 +182,144 @@ export function getPeakTemperatureC(termux: TermuxSystemMetrics): { celsius: num
   return peak;
 }
 
+export function sanitizeBatteryDrainState(raw: unknown): BatteryDrainState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const startedAtMs = Number(obj.startedAtMs);
+  const startPct = Number(obj.startPct);
+  const lastAtMs = Number(obj.lastAtMs);
+  const lastPct = Number(obj.lastPct);
+  const lastRateRaw = obj.lastRatePctPerHour;
+  const lastRatePctPerHour =
+    lastRateRaw !== null && lastRateRaw !== undefined && Number.isFinite(Number(lastRateRaw)) && Number(lastRateRaw) > 0
+      ? Number(lastRateRaw)
+      : null;
+
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(startPct) || !Number.isFinite(lastAtMs) || !Number.isFinite(lastPct)) {
+    return null;
+  }
+  return { startedAtMs, startPct, lastAtMs, lastPct, lastRatePctPerHour };
+}
+
+/**
+ * Tracks live battery discharge rate across probes and estimates how long until
+ * the unplugged Termux bridge phone dies (plus exact ISO timestamp).
+ */
+export function updateBatteryDrainStateAndEstimate(
+  prev: BatteryDrainState | null,
+  termux: TermuxSystemMetrics,
+  nowMs = Date.now()
+): { nextState: BatteryDrainState | null; estimate: BatteryEstimate | null; stateChanged: boolean } {
+  if (!termux.available || !termux.battery) {
+    return { nextState: prev, estimate: null, stateChanged: false };
+  }
+
+  const pct = termux.battery.percentage;
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) {
+    return { nextState: prev, estimate: null, stateChanged: false };
+  }
+
+  const charging = isPhoneCharging(termux.battery);
+
+  // If plugged in / charging, clear the active unplug session while retaining learned drain rate
+  if (charging !== false) {
+    if (!prev || prev.startedAtMs === 0) {
+      return { nextState: prev, estimate: null, stateChanged: false };
+    }
+    const cleared: BatteryDrainState = {
+      startedAtMs: 0,
+      startPct: pct,
+      lastAtMs: nowMs,
+      lastPct: pct,
+      lastRatePctPerHour: prev.lastRatePctPerHour,
+    };
+    return { nextState: cleared, estimate: null, stateChanged: true };
+  }
+
+  // Phone is actively unplugged (discharging)
+  const clampedPct = Math.max(0, Math.min(100, pct));
+  const sessionBroken =
+    !prev ||
+    prev.startedAtMs <= 0 ||
+    clampedPct > prev.startPct + 1 ||
+    clampedPct > prev.lastPct + 2 ||
+    nowMs - prev.lastAtMs > 12 * 3_600_000;
+
+  let nextState: BatteryDrainState;
+  if (sessionBroken) {
+    nextState = {
+      startedAtMs: nowMs,
+      startPct: clampedPct,
+      lastAtMs: nowMs,
+      lastPct: clampedPct,
+      lastRatePctPerHour: prev?.lastRatePctPerHour ?? null,
+    };
+  } else {
+    nextState = {
+      startedAtMs: prev.startedAtMs,
+      startPct: prev.startPct,
+      lastAtMs: nowMs,
+      lastPct: clampedPct,
+      lastRatePctPerHour: prev.lastRatePctPerHour,
+    };
+  }
+
+  const elapsedMs = Math.max(0, nowMs - nextState.startedAtMs);
+  const sampleMinutes = Math.round(elapsedMs / 60_000);
+  const droppedPct = nextState.startPct - clampedPct;
+
+  let drainRatePctPerHour: number;
+  let source: BatteryEstimate['source'];
+
+  if (droppedPct >= 1 && elapsedMs >= 60_000) {
+    const rawSessionRate = droppedPct / (elapsedMs / 3_600_000);
+    const boundedSessionRate = Math.min(80, Math.max(0.8, rawSessionRate));
+    if (nextState.lastRatePctPerHour && droppedPct < 3) {
+      drainRatePctPerHour = boundedSessionRate * 0.7 + nextState.lastRatePctPerHour * 0.3;
+    } else {
+      drainRatePctPerHour = boundedSessionRate;
+    }
+    drainRatePctPerHour = Math.round(drainRatePctPerHour * 10) / 10;
+    nextState.lastRatePctPerHour = drainRatePctPerHour;
+    source = 'measured';
+  } else if (nextState.lastRatePctPerHour && nextState.lastRatePctPerHour > 0) {
+    drainRatePctPerHour = Math.round(nextState.lastRatePctPerHour * 10) / 10;
+    source = 'learned';
+  } else {
+    // Immediate sensible Android + Termux tunnel baseline until the first 1% drop calibrates it
+    const cpuFactor =
+      termux.cpuUsagePercent !== null && termux.cpuUsagePercent !== undefined
+        ? Math.min(14, Math.max(0, termux.cpuUsagePercent * 0.14))
+        : 2;
+    drainRatePctPerHour = Math.round((6.5 + cpuFactor) * 10) / 10;
+    source = 'baseline';
+  }
+
+  const remainingHours = clampedPct > 0 ? clampedPct / drainRatePctPerHour : 0;
+  const remainingMinutes = Math.max(1, Math.min(72 * 60, Math.round(remainingHours * 60)));
+  const estimatedEmptyAt = new Date(nowMs + remainingMinutes * 60_000).toISOString();
+
+  const stateChanged =
+    sessionBroken ||
+    !prev ||
+    prev.lastPct !== nextState.lastPct ||
+    prev.lastRatePctPerHour !== nextState.lastRatePctPerHour ||
+    nowMs - prev.lastAtMs >= 60_000;
+
+  return {
+    nextState,
+    stateChanged,
+    estimate: {
+      remainingMinutes,
+      estimatedEmptyAt,
+      drainRatePctPerHour,
+      source,
+      sampleMinutes,
+      unpluggedSince: nextState.startedAtMs > 0 ? new Date(nextState.startedAtMs).toISOString() : null,
+    },
+  };
+}
+
 /**
  * Evaluates live NAS + Termux phone metrics against configured warning thresholds.
  */
@@ -162,7 +327,8 @@ export function evaluateNasAlerts(
   health: NasHealthResult,
   termux: TermuxSystemMetrics,
   config: NasAlertConfig,
-  mode: 'nas' | 'local'
+  mode: 'nas' | 'local',
+  batteryEstimate?: BatteryEstimate | null
 ): NasActiveAlert[] {
   const alerts: NasActiveAlert[] = [];
 
@@ -188,13 +354,20 @@ export function evaluateNasAlerts(
     const isUnplugged = charging === false;
 
     if (pct !== null && pct !== undefined && isUnplugged) {
+      const estSuffix = batteryEstimate
+        ? ` (~${formatBatteryDuration(batteryEstimate.remainingMinutes)} left)`
+        : '';
+      const estSentence = batteryEstimate
+        ? ` Estimated ~${formatBatteryDuration(batteryEstimate.remainingMinutes)} remaining (${batteryEstimate.drainRatePctPerHour}%/hr${batteryEstimate.source === 'baseline' ? ' est.' : ''}).`
+        : '';
+
       if (pct <= config.criticalBatteryPercent) {
         alerts.push({
           code: 'battery_critical_unplugged',
           severity: 'critical',
           title: `Critical Battery (${Math.round(pct)}%) — Not Charging`,
-          message: `The Termux bridge phone is unplugged and down to ${Math.round(pct)}%. Plug it in immediately before the NAS tunnel powers off.`,
-          metricValue: `${Math.round(pct)}% (Discharging)`,
+          message: `The Termux bridge phone is unplugged and down to ${Math.round(pct)}%.${estSentence} Plug it in immediately before the NAS tunnel powers off.`,
+          metricValue: `${Math.round(pct)}%${estSuffix}`,
           thresholdLabel: `≤ ${config.criticalBatteryPercent}% unplugged`,
           shouldEmail: true,
         });
@@ -203,8 +376,8 @@ export function evaluateNasAlerts(
           code: 'battery_low_unplugged',
           severity: 'warning',
           title: `Low Battery (${Math.round(pct)}%) — Not Charging`,
-          message: `The Termux bridge phone is not charging and battery dropped below ${config.lowBatteryPercent}% (${Math.round(pct)}%).`,
-          metricValue: `${Math.round(pct)}% (Discharging)`,
+          message: `The Termux bridge phone is not charging and battery dropped below ${config.lowBatteryPercent}% (${Math.round(pct)}%).${estSentence}`,
+          metricValue: `${Math.round(pct)}%${estSuffix}`,
           thresholdLabel: `≤ ${config.lowBatteryPercent}% unplugged`,
           shouldEmail: true,
         });
@@ -213,8 +386,8 @@ export function evaluateNasAlerts(
           code: 'phone_unplugged',
           severity: 'info',
           title: `Bridge Phone Running on Battery (${Math.round(pct)}%)`,
-          message: `Charger is disconnected (${termux.battery.status || 'Discharging'}). Email alert will trigger automatically if it drops below ${config.lowBatteryPercent}%.`,
-          metricValue: `${Math.round(pct)}% (Unplugged)`,
+          message: `Charger is disconnected (${termux.battery.status || 'Discharging'}).${estSentence} Email alert triggers below ${config.lowBatteryPercent}%.`,
+          metricValue: `${Math.round(pct)}%${estSuffix}`,
           thresholdLabel: 'Charger check',
           shouldEmail: false,
         });
@@ -313,9 +486,10 @@ export function buildNasAlertEmail(params: {
   health: NasHealthResult;
   termux: TermuxSystemMetrics;
   gatewayUrl: string;
+  batteryEstimate?: BatteryEstimate | null;
   isTest?: boolean;
 }): { subject: string; text: string; html: string } {
-  const { alerts, health, termux, gatewayUrl, isTest = false } = params;
+  const { alerts, health, termux, gatewayUrl, batteryEstimate, isTest = false } = params;
   const hasCritical = alerts.some((a) => a.severity === 'critical');
   const peak = getPeakTemperatureC(termux);
 
@@ -329,6 +503,10 @@ export function buildNasAlertEmail(params: {
     termux.available && termux.battery?.percentage !== null && termux.battery?.percentage !== undefined
       ? `${Math.round(termux.battery.percentage)}% (${termux.battery.status || 'Unknown'})`
       : 'Not reported';
+
+  const estBatterySummary = batteryEstimate
+    ? `~${formatBatteryDuration(batteryEstimate.remainingMinutes)} left (est. empty ${new Date(batteryEstimate.estimatedEmptyAt).toUTCString().replace(' GMT', ' UTC')} · ${batteryEstimate.drainRatePctPerHour}%/hr)`
+    : null;
 
   const tempSummary = peak ? `${peak.celsius.toFixed(1)}°C (${peak.label})` : 'Not reported';
   const cpuSummary =
@@ -347,6 +525,7 @@ export function buildNasAlertEmail(params: {
     'Live Snapshot:',
     `- Gateway: ${gatewayUrl} (${health.online && health.nasConnected ? `Online, ${health.latencyMs}ms` : 'Offline'})`,
     `- Phone Battery: ${batterySummary}`,
+    ...(estBatterySummary ? [`- Est. Battery Left: ${estBatterySummary}`] : []),
     `- Peak Temperature: ${tempSummary}`,
     `- Phone CPU Load: ${cpuSummary}`,
     `- Phone Memory: ${memSummary}`,
@@ -377,6 +556,7 @@ export function buildNasAlertEmail(params: {
       <table style="width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 16px; background: #FFFFFF; border: 1px solid #E6E0D6;">
         <tr><td style="padding: 9px 12px; color: #6E685F; border-bottom: 1px solid #E6E0D6; width: 150px;">Gateway</td><td style="padding: 9px 12px; border-bottom: 1px solid #E6E0D6; font-family: monospace;">${escapeHtml(gatewayUrl)} (${health.online && health.nasConnected ? `Online · ${health.latencyMs}ms` : 'Offline'})</td></tr>
         <tr><td style="padding: 9px 12px; color: #6E685F; border-bottom: 1px solid #E6E0D6;">Phone Battery</td><td style="padding: 9px 12px; border-bottom: 1px solid #E6E0D6; font-family: monospace;">${escapeHtml(batterySummary)}</td></tr>
+        ${estBatterySummary ? `<tr><td style="padding: 9px 12px; color: #6E685F; border-bottom: 1px solid #E6E0D6;">Est. Time Left</td><td style="padding: 9px 12px; border-bottom: 1px solid #E6E0D6; font-family: monospace;">${escapeHtml(estBatterySummary)}</td></tr>` : ''}
         <tr><td style="padding: 9px 12px; color: #6E685F; border-bottom: 1px solid #E6E0D6;">Peak Temp</td><td style="padding: 9px 12px; border-bottom: 1px solid #E6E0D6; font-family: monospace;">${escapeHtml(tempSummary)}</td></tr>
         <tr><td style="padding: 9px 12px; color: #6E685F; border-bottom: 1px solid #E6E0D6;">CPU / Memory</td><td style="padding: 9px 12px; border-bottom: 1px solid #E6E0D6; font-family: monospace;">${escapeHtml(cpuSummary)} / ${escapeHtml(memSummary)}</td></tr>
         <tr><td style="padding: 9px 12px; color: #6E685F;">Timestamp</td><td style="padding: 9px 12px; font-family: monospace;">${escapeHtml(new Date().toUTCString())}</td></tr>

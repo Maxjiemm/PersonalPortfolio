@@ -38,7 +38,11 @@ import {
   buildNasAlertEmail,
   evaluateNasAlerts,
   getDefaultNasAlertConfig,
+  sanitizeBatteryDrainState,
   sanitizeNasAlertConfig,
+  updateBatteryDrainStateAndEstimate,
+  type BatteryDrainState,
+  type BatteryEstimate,
   type NasActiveAlert,
   type NasAlertConfig,
   type NasAlertLogItem,
@@ -300,12 +304,41 @@ async function sendNasAlertEmail(
   }
 }
 
+async function loadBatteryDrainState(db: D1Database): Promise<BatteryDrainState | null> {
+  try {
+    const row = await db
+      .prepare("SELECT value FROM admin_settings WHERE key = 'nas_battery_drain_state'")
+      .first<{ value: string }>();
+    if (row?.value) {
+      return sanitizeBatteryDrainState(JSON.parse(row.value));
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function saveBatteryDrainState(db: D1Database, state: BatteryDrainState): Promise<void> {
+  try {
+    await db
+      .prepare(
+        `INSERT INTO admin_settings (key, value, updated_at) VALUES ('nas_battery_drain_state', ?, datetime('now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      )
+      .bind(JSON.stringify(state))
+      .run();
+  } catch {
+    // ignore
+  }
+}
+
 async function evaluateAndDispatchNasAlerts(
   env: Env,
   health: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['health'],
   termux: Awaited<ReturnType<typeof probeNasAndTermuxTelemetry>>['termux'],
   gatewayUrl: string
 ): Promise<{
+  batteryEstimate: BatteryEstimate | null;
   alerts: NasActiveAlert[];
   alertConfig: NasAlertConfig;
   emailConfigured: boolean;
@@ -313,8 +346,19 @@ async function evaluateAndDispatchNasAlerts(
   emailedCount: number;
 }> {
   await ensureSecurityAndAlertTables(env.DB);
-  const alertConfig = await loadNasAlertConfig(env);
-  const alerts = evaluateNasAlerts(health, termux, alertConfig, 'nas');
+  const [alertConfig, prevDrainState] = await Promise.all([
+    loadNasAlertConfig(env),
+    loadBatteryDrainState(env.DB),
+  ]);
+  const { nextState, estimate: batteryEstimate, stateChanged } = updateBatteryDrainStateAndEstimate(
+    prevDrainState,
+    termux
+  );
+  if (stateChanged && nextState) {
+    await saveBatteryDrainState(env.DB, nextState);
+  }
+
+  const alerts = evaluateNasAlerts(health, termux, alertConfig, 'nas', batteryEstimate);
   const emailConfigured = Boolean(env.RESEND_API_KEY?.trim());
   let emailedCount = 0;
 
@@ -335,7 +379,7 @@ async function evaluateAndDispatchNasAlerts(
     }
 
     if (dueAlerts.length > 0) {
-      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl });
+      const emailPayload = buildNasAlertEmail({ alerts: dueAlerts, health, termux, gatewayUrl, batteryEstimate });
       const status = await sendNasAlertEmail(env, alertConfig.recipientEmail, emailPayload);
       if (status === 'sent') emailedCount = dueAlerts.length;
       for (const alert of dueAlerts) {
@@ -351,6 +395,7 @@ async function evaluateAndDispatchNasAlerts(
   }
 
   return {
+    batteryEstimate,
     alerts,
     alertConfig,
     emailConfigured,
@@ -2150,6 +2195,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         health,
         termux,
         storage,
+        batteryEstimate: alertState.batteryEstimate,
         alerts: alertState.alerts,
         alertConfig: alertState.alertConfig,
         emailConfigured: alertState.emailConfigured,
@@ -2173,7 +2219,11 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
     if (method === 'POST' && pathname === '/admin/nas/alerts/test') {
       await ensureSecurityAndAlertTables(env.DB);
       const { health, termux } = await probeNasAndTermuxTelemetry(nasConfig);
-      const alertConfig = await loadNasAlertConfig(env);
+      const [alertConfig, prevDrain] = await Promise.all([
+        loadNasAlertConfig(env),
+        loadBatteryDrainState(env.DB),
+      ]);
+      const { estimate: batteryEstimate } = updateBatteryDrainStateAndEstimate(prevDrain, termux);
       const testAlerts: NasActiveAlert[] = [
         {
           code: 'battery_low_unplugged',
@@ -2190,6 +2240,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         health,
         termux,
         gatewayUrl: nasConfig.gatewayUrl,
+        batteryEstimate,
         isTest: true,
       });
       const emailStatus = await sendNasAlertEmail(env, alertConfig.recipientEmail, payload);

@@ -20,6 +20,16 @@ interface StudioAdminNasBadgeProps {
   storageUsedBytes?: number;
 }
 
+function formatShortDuration(totalMinutes: number): string {
+  const mins = Math.max(1, Math.round(totalMinutes));
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const remMins = mins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  return `${remMins}m`;
+}
+
 function getChargingState(battery: NonNullable<NasTelemetryResponse['termux']['battery']>): boolean | null {
   const status = (battery.status || '').toUpperCase().trim();
   const plugged = (battery.plugged || '').toUpperCase().trim();
@@ -170,7 +180,15 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
                           ? 'text-amber-800 dark:text-amber-300'
                           : ''
                     }`}
-                    title={isCharging ? 'Phone Battery (Charging)' : isUnplugged ? 'Phone Battery (Not Charging)' : 'Phone Battery'}
+                    title={
+                      isCharging
+                        ? 'Phone Battery (Charging)'
+                        : isUnplugged && telemetry?.batteryEstimate
+                          ? `Not charging · ~${formatShortDuration(telemetry.batteryEstimate.remainingMinutes)} left (est. empty around ${new Date(telemetry.batteryEstimate.estimatedEmptyAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`
+                          : isUnplugged
+                            ? 'Phone Battery (Not Charging)'
+                            : 'Phone Battery'
+                    }
                   >
                     {isCharging ? (
                       <BatteryCharging className="h-2.5 w-2.5 text-[#15803D] dark:text-[#34D399]" />
@@ -179,7 +197,12 @@ export function StudioAdminNasBadge({ overviewNas, storageUsedBytes = 0 }: Studi
                     ) : (
                       <Battery className="h-2.5 w-2.5" />
                     )}
-                    {batteryPct}%{isUnplugged ? ' unplugged' : ''}
+                    {batteryPct}%
+                    {isUnplugged
+                      ? telemetry?.batteryEstimate
+                        ? ` · ~${formatShortDuration(telemetry.batteryEstimate.remainingMinutes)}`
+                        : ' unplugged'
+                      : ''}
                   </span>
                 )}
                 {peakTemp !== null && (

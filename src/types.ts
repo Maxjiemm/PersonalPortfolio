@@ -236,6 +236,15 @@ export interface NasAlertLogItem {
   createdAt: string;
 }
 
+export interface BatteryEstimate {
+  remainingMinutes: number;
+  estimatedEmptyAt: string;
+  drainRatePctPerHour: number;
+  source: 'measured' | 'learned' | 'baseline';
+  sampleMinutes: number;
+  unpluggedSince: string | null;
+}
+
 export interface NasTelemetryResponse {
   gatewayUrl: string;
   projectName: string;
@@ -244,6 +253,7 @@ export interface NasTelemetryResponse {
   health: NasHealthStatus;
   termux: TermuxSystemMetrics;
   storage: Required<StorageBreakdown>;
+  batteryEstimate?: BatteryEstimate | null;
   alerts?: NasActiveAlert[];
   alertConfig?: NasAlertConfig;
   emailConfigured?: boolean;

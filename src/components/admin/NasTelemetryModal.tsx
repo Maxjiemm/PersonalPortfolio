@@ -262,6 +262,36 @@ function getPeakThermal(termux: NasTelemetryResponse['termux'] | undefined): { c
   return peak;
 }
 
+function formatDurationLeft(totalMinutes: number): string {
+  const mins = Math.max(1, Math.round(totalMinutes));
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor((mins % 1440) / 60);
+  const remMins = mins % 60;
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  if (hours > 0) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+  return `${remMins}m`;
+}
+
+function formatDieTime(iso: string): string {
+  const target = new Date(iso);
+  if (Number.isNaN(target.getTime())) return '';
+  const now = new Date();
+  const timeStr = target.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) return timeStr;
+  const tomorrow = new Date(now);
+  tomorrow.setDate(now.getDate() + 1);
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `tmrw ${timeStr}`;
+  return `${target.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${timeStr}`;
+}
+
 function formatLogTimestamp(iso: string): string {
   const parsed = new Date(iso.includes('T') ? iso : `${iso.replace(' ', 'T')}Z`);
   if (Number.isNaN(parsed.getTime())) return iso;
@@ -403,6 +433,7 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
   const isOnline = Boolean(data?.health.online && data?.health.nasConnected);
   const termux = data?.termux;
   const storage = data?.storage;
+  const batteryEstimate = data?.batteryEstimate ?? null;
   const alerts = data?.alerts || [];
   const recentAlerts: NasAlertLogItem[] = data?.recentAlerts || [];
   const emailConfigured = Boolean(data?.emailConfigured);
@@ -693,11 +724,22 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                           : chargingState === true
                             ? 'Charging'
                             : chargingState === false
-                              ? isUnpluggedLow
-                                ? 'Not charging — Low'
-                                : 'Not charging'
+                              ? batteryEstimate
+                                ? `~${formatDurationLeft(batteryEstimate.remainingMinutes)} left · dies ~${formatDieTime(batteryEstimate.estimatedEmptyAt)}`
+                                : isUnpluggedLow
+                                  ? 'Not charging — Low'
+                                  : 'Not charging'
                               : termux?.battery?.status || 'Reported'}
                       </p>
+                      {chargingState === false && batteryEstimate && (
+                        <p className="mt-0.5 font-mono text-[10px] text-[#6E685F] dark:text-[#9A958C]">
+                          {batteryEstimate.source === 'measured'
+                            ? `Unplugged · ${batteryEstimate.drainRatePctPerHour}%/hr live`
+                            : batteryEstimate.source === 'learned'
+                              ? `Unplugged · ~${batteryEstimate.drainRatePctPerHour}%/hr typical`
+                              : 'Unplugged · calibrating drain'}
+                        </p>
+                      )}
                     </div>
 
                     {/* 3. Peak Temperature */}
@@ -1152,6 +1194,27 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                                     .join(' · ') || 'Available'
                                 : 'Termux:API not reporting'}
                             </p>
+                            {chargingState === false && batteryEstimate && (
+                              <p
+                                className={`mt-1.5 border-t border-[#E6E0D6] pt-1.5 font-mono text-[10px] tabular-nums dark:border-[#26262A] ${
+                                  isUnpluggedLow
+                                    ? 'font-semibold text-[#8A2F3A] dark:text-[#E18993]'
+                                    : 'text-amber-800 dark:text-amber-300'
+                                }`}
+                              >
+                                ~{formatDurationLeft(batteryEstimate.remainingMinutes)} left · dies ~
+                                {formatDieTime(batteryEstimate.estimatedEmptyAt)}
+                                <span className="block text-[9.5px] font-normal text-[#6E685F] dark:text-[#9A958C]">
+                                  {batteryEstimate.drainRatePctPerHour}%/hr (
+                                  {batteryEstimate.source === 'measured'
+                                    ? 'live measured'
+                                    : batteryEstimate.source === 'learned'
+                                      ? 'prior drain'
+                                      : 'calibrating'}
+                                  )
+                                </span>
+                              </p>
+                            )}
                           </div>
 
                           {/* Uptime */}
