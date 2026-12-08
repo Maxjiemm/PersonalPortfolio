@@ -178,6 +178,96 @@ export async function processPortfolioImage(file: File): Promise<{ blob: Blob; w
   }
 }
 
+const PREVIEWABLE_CLIENT_IMAGE_RE = /\.(jpe?g|png|webp|avif)$/i;
+
+function canvasToOptimizedBlob(canvas: HTMLCanvasElement, quality = 0.8): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (webpBlob) => {
+        if (webpBlob && webpBlob.size > 0 && webpBlob.type === 'image/webp') {
+          resolve(webpBlob);
+          return;
+        }
+        canvas.toBlob(
+          (jpegBlob) => {
+            if (!jpegBlob || jpegBlob.size === 0) {
+              reject(new Error('Failed to encode preview image'));
+              return;
+            }
+            resolve(jpegBlob);
+          },
+          'image/jpeg',
+          Math.min(0.86, quality + 0.04)
+        );
+      },
+      'image/webp',
+      quality
+    );
+  });
+}
+
+/**
+ * Generates a lightweight unwatermarked WebP preview (max 1600px on the longest edge, 80% quality)
+ * for NAS Cloud Drive and Shared Event uploads so grid & click-to-view previews load near-instantly
+ * while keeping the original full-resolution file intact for downloads.
+ *
+ * Returns `null` gracefully for non-images, animated GIFs, unsupported formats (e.g. HEIC on desktop),
+ * or files that are already smaller than the preview.
+ */
+export async function generateNasPreviewImage(
+  source: Blob,
+  filename: string,
+  options?: { maxDimension?: number; quality?: number }
+): Promise<{ blob: Blob; width: number; height: number } | null> {
+  const mime = (source.type || '').toLowerCase();
+  if (mime === 'image/gif' || /\.gif$/i.test(filename)) return null;
+  if (!PREVIEWABLE_CLIENT_IMAGE_RE.test(filename) && !/^image\/(jpeg|png|webp|avif)$/.test(mime)) {
+    return null;
+  }
+
+  const maxDimension = options?.maxDimension ?? 1600;
+  const quality = options?.quality ?? 0.8;
+  const objectUrl = URL.createObjectURL(source);
+  try {
+    const img = await loadImageFromSource(objectUrl);
+    const origW = img.naturalWidth || img.width;
+    const origH = img.naturalHeight || img.height;
+    if (!origW || !origH) return null;
+
+    const longest = Math.max(origW, origH);
+    const scale = longest > maxDimension ? maxDimension / longest : 1;
+    const width = Math.max(1, Math.round(origW * scale));
+    const height = Math.max(1, Math.round(origH * scale));
+
+    // Skip creating a duplicate preview if the original is already tiny and web-sized
+    if (scale === 1 && source.size <= 180 * 1024) {
+      return null;
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const blob = await canvasToOptimizedBlob(canvas, quality);
+    // Only store the preview if it is meaningfully smaller than the original
+    if (blob.size >= source.size * 0.92) {
+      return null;
+    }
+
+    return { blob, width, height };
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 /**
  * Downloads a watermarked proof file cleanly.
  * For newly uploaded photos the preview is already baked-in WebP;

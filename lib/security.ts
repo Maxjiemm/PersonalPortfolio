@@ -5,6 +5,7 @@
  */
 
 export const MAX_STUDIO_UPLOAD_BYTES = 95 * 1024 * 1024; // 95 MB Cloudflare Workers safe ceiling
+export const MAX_NAS_PREVIEW_BYTES = 5 * 1024 * 1024; // 5 MB strict ceiling for generated preview images
 
 export const ALLOWED_STUDIO_IMAGE_EXT_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
 export const ALLOWED_PUBLIC_MEDIA_EXT_RE = /\.(jpe?g|png|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i;
@@ -224,6 +225,24 @@ export async function validateAdminDriveUpload(blob: Blob, filename: string): Pr
   }
 
   return { ok: true, detectedType: 'application/octet-stream' };
+}
+
+/**
+ * Validates an optional companion preview image generated alongside a NAS photo upload.
+ * Strictly requires a valid raster image signature (WebP/JPEG/PNG/AVIF) under 5 MB.
+ */
+export async function validateNasPreviewBlob(blob: Blob): Promise<MagicByteCheckResult> {
+  if (blob.size <= 0) {
+    return { ok: false, reason: 'Preview image is empty.' };
+  }
+  if (blob.size > MAX_NAS_PREVIEW_BYTES) {
+    return { ok: false, reason: 'Preview image exceeds the 5 MB preview ceiling.' };
+  }
+  const check = await verifyMediaMagicBytes(blob, 'preview.webp', 'image-only');
+  if (!check.ok) {
+    return { ok: false, reason: check.reason || 'Preview image failed signature verification.' };
+  }
+  return check;
 }
 
 /**

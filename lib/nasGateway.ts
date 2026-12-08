@@ -91,13 +91,58 @@ export interface TermuxSystemMetrics {
 const SLUG_SEGMENT_RE = /^[a-z0-9][a-z0-9-]{0,79}$/;
 const SAFE_SEGMENT_RE = /^[a-zA-Z0-9._-]+$/;
 const FOLDER_MARKER_FILE = '.nas_folder';
+export const NAS_PREVIEW_SUBDIR = '__previews';
 
 export const ALLOWED_PUBLIC_SHARE_MEDIA_RE =
   /\.(jpe?g|png|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i;
 
+export const PREVIEWABLE_IMAGE_EXT_RE = /\.(jpe?g|png|webp|avif)$/i;
+
 export function isFolderMarkerFile(name: string): boolean {
   const base = name.split('/').pop() || name;
-  return base === FOLDER_MARKER_FILE || base === '.keep' || base === '.DS_Store';
+  return base === FOLDER_MARKER_FILE || base === '.keep' || base === '.DS_Store' || base === NAS_PREVIEW_SUBDIR;
+}
+
+export function isPreviewableImageName(filename: string): boolean {
+  return PREVIEWABLE_IMAGE_EXT_RE.test(filename);
+}
+
+export function hasInternalPreviewSegment(rawPath: string): boolean {
+  return rawPath
+    .split('/')
+    .map((s) => s.trim())
+    .some((seg) => seg === NAS_PREVIEW_SUBDIR);
+}
+
+/**
+ * Deterministic WebP preview filename for a given NAS image filename.
+ * Guaranteed <= 140 chars so sanitizeNasFilename never truncates or mismatches it.
+ */
+export function getNasPreviewFilename(originalFilename: string): string {
+  const safeOrig = sanitizeNasFilename(originalFilename);
+  const trimmed = safeOrig.length > 134 ? safeOrig.slice(0, 134) : safeOrig;
+  return `${trimmed}.webp`;
+}
+
+/**
+ * Resolves the companion preview folder and path (`<dir>/__previews/<name>.webp`)
+ * for an already-validated original NAS image relative path.
+ */
+export function getNasPreviewLocation(originalRelativePath: string): {
+  previewDir: string;
+  previewFilename: string;
+  previewPath: string;
+} | null {
+  const normalized = normalizeNasRelativePath(originalRelativePath, false);
+  if (!normalized || hasInternalPreviewSegment(normalized)) return null;
+  const parts = normalized.split('/');
+  const filename = parts.pop() || '';
+  if (!filename || !isPreviewableImageName(filename)) return null;
+  const parentDir = parts.join('/');
+  const previewDir = parentDir ? `${parentDir}/${NAS_PREVIEW_SUBDIR}` : NAS_PREVIEW_SUBDIR;
+  const previewFilename = getNasPreviewFilename(filename);
+  const previewPath = `${previewDir}/${previewFilename}`;
+  return { previewDir, previewFilename, previewPath };
 }
 
 /**
@@ -183,7 +228,7 @@ export function normalizeNasRelativePath(rawPath: string, allowEmpty = false): s
     return null;
   }
   const segments = cleaned.split('/').filter(Boolean);
-  if (segments.length === 0 || segments.length > 8) return null;
+  if (segments.length === 0 || segments.length > 10) return null;
   for (const seg of segments) {
     if (seg === '.' || seg === '..' || !SAFE_SEGMENT_RE.test(seg)) {
       return null;

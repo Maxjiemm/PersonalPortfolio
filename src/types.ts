@@ -390,6 +390,8 @@ export interface NasDriveEntry {
   isDirectory: boolean;
   modifiedAt: string | null;
   kind: NasDriveEntryKind;
+  previewUrl: string | null;
+  hasPreview?: boolean;
   streamUrl: string | null;
   downloadUrl: string | null;
   share: NasShareRecord | null;
@@ -423,6 +425,8 @@ export interface PublicShareEntry {
   isDirectory: boolean;
   modifiedAt: string | null;
   kind: NasDriveEntryKind;
+  previewUrl: string | null;
+  hasPreview?: boolean;
   streamUrl: string | null;
   downloadUrl: string | null;
 }

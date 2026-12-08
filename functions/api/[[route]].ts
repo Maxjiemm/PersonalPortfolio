@@ -10,6 +10,7 @@
 
 import {
   ALLOWED_PUBLIC_SHARE_MEDIA_RE,
+  NAS_PREVIEW_SUBDIR,
   buildNasPublicUrl,
   checkNasHealth,
   createNasFolder,
@@ -17,6 +18,10 @@ import {
   deleteNasFilesInBatches,
   fetchOriginalFromNas,
   getNasConfig,
+  getNasPreviewFilename,
+  getNasPreviewLocation,
+  hasInternalPreviewSegment,
+  isPreviewableImageName,
   listNasFolder,
   normalizeNasRelativePath,
   probeNasAndTermuxTelemetry,
@@ -32,6 +37,7 @@ import {
   extractClientIpFromHeaders,
   resolveSafeStreamHeaders,
   validateAdminDriveUpload,
+  validateNasPreviewBlob,
   verifyMediaMagicBytes,
 } from '../../lib/security';
 import {
@@ -1752,9 +1758,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       const rawSubPath = (url.searchParams.get('path') || '').trim();
-      if (!rawSubPath) return json({ error: 'Missing file path' }, 400);
+      if (!rawSubPath || hasInternalPreviewSegment(rawSubPath)) return json({ error: 'Missing or invalid file path' }, 400);
       const fullPath = resolvePathWithinRoot(String(share.root_path), rawSubPath);
-      if (!fullPath || fullPath === String(share.root_path)) {
+      if (!fullPath || fullPath === String(share.root_path) || hasInternalPreviewSegment(fullPath)) {
         return json({ error: 'Invalid file path' }, 400);
       }
 
@@ -1763,10 +1769,30 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       const download = url.searchParams.get('download') === '1';
+      const wantPreview = !download && url.searchParams.get('preview') === '1';
       const safeName = sanitizeNasFilename(fullPath.split('/').pop() || 'file');
 
       try {
-        const upstream = await fetchOriginalFromNas(nasConfig, fullPath, request.headers.get('Range'));
+        let upstream: Response | null = null;
+        let servedPreview = false;
+        let servedName = safeName;
+
+        if (wantPreview && isPreviewableImageName(safeName)) {
+          const previewLoc = getNasPreviewLocation(fullPath);
+          if (previewLoc) {
+            const previewRes = await fetchOriginalFromNas(nasConfig, previewLoc.previewPath, null);
+            if (previewRes.ok) {
+              upstream = previewRes;
+              servedPreview = true;
+              servedName = previewLoc.previewFilename;
+            }
+          }
+        }
+
+        if (!upstream) {
+          upstream = await fetchOriginalFromNas(nasConfig, fullPath, request.headers.get('Range'));
+        }
+
         if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
           return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
         }
@@ -1779,8 +1805,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
         const safeStream = resolveSafeStreamHeaders({
           upstreamContentType: upstream.headers.get('content-type'),
-          filename: safeName,
-          fallbackMime: guessMediaMime(safeName),
+          filename: servedName,
+          fallbackMime: servedPreview ? 'image/webp' : guessMediaMime(safeName),
           forceDownload: download,
         });
         const headers = new Headers();
@@ -1788,8 +1814,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         headers.set('X-Content-Type-Options', 'nosniff');
         headers.set('Cross-Origin-Resource-Policy', 'same-origin');
         headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
-        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
-        headers.set('Cache-Control', 'private, max-age=300');
+        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${servedName}"`);
+        headers.set('Cache-Control', servedPreview ? 'private, max-age=86400' : 'private, max-age=300');
+        if (servedPreview) headers.set('X-Preview-Served', '1');
         const contentLength = upstream.headers.get('content-length');
         if (contentLength) headers.set('Content-Length', contentLength);
         const contentRange = upstream.headers.get('content-range');
@@ -1902,6 +1929,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
 
       const file = formData.get('file');
+      const previewField = formData.get('preview');
       const rawSubPath = String(formData.get('subPath') || '').trim();
       const rawFilename = String(formData.get('filename') || '').trim();
 
@@ -1910,12 +1938,18 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       const safeSubPath = normalizeNasRelativePath(rawSubPath, true);
-      if (safeSubPath === null || (safeSubPath && safeSubPath.split('/').length > 2)) {
+      if (
+        safeSubPath === null ||
+        hasInternalPreviewSegment(safeSubPath) ||
+        (safeSubPath && safeSubPath.split('/').length > 2)
+      ) {
         return json({ error: 'Invalid upload destination folder' }, 400);
       }
 
       const targetFolder = resolvePathWithinRoot(String(share.root_path), safeSubPath);
-      if (!targetFolder) return json({ error: 'Invalid upload destination folder' }, 400);
+      if (!targetFolder || hasInternalPreviewSegment(targetFolder)) {
+        return json({ error: 'Invalid upload destination folder' }, 400);
+      }
 
       const fallbackName = file instanceof File && file.name ? file.name : 'upload.jpg';
       const safeOrigName = sanitizeNasFilename(rawFilename || fallbackName);
@@ -1930,6 +1964,15 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         return json({ error: magicCheck.reason || 'File failed security signature verification.' }, 400);
       }
 
+      let validPreview: Blob | null = null;
+      if (previewField instanceof Blob && previewField.size > 0 && isPreviewableImageName(safeOrigName)) {
+        const previewCheck = await validateNasPreviewBlob(previewField);
+        if (!previewCheck.ok) {
+          return json({ error: previewCheck.reason || 'Invalid preview image' }, 400);
+        }
+        validPreview = previewField;
+      }
+
       const maxFileMb = Math.min(95, Math.max(1, Number(share.max_file_mb || 50)));
       const maxFileBytes = maxFileMb * 1024 * 1024;
       if (file.size > maxFileBytes) {
@@ -1939,7 +1982,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       const maxTotalMb = Math.max(50, Number(share.max_total_mb || 2048));
       const maxTotalBytes = maxTotalMb * 1024 * 1024;
       const currentUploadedBytes = Math.max(0, Number(share.total_uploaded_bytes || 0));
-      if (currentUploadedBytes + file.size > maxTotalBytes) {
+      const plannedBytes = file.size + (validPreview?.size || 0);
+      if (currentUploadedBytes + plannedBytes > maxTotalBytes) {
         return json({ error: 'This event folder has reached its shared upload storage quota.' }, 413);
       }
 
@@ -1954,19 +1998,41 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           allowAnyFolder: true,
         });
 
+        let hasPreview = false;
+        let uploadedPreviewBytes = 0;
+        if (validPreview) {
+          const previewLoc = getNasPreviewLocation(uploaded.relativePath);
+          if (previewLoc) {
+            try {
+              await uploadFileToNas(nasConfig, {
+                file: validPreview,
+                folder: previewLoc.previewDir,
+                filename: previewLoc.previewFilename,
+                allowAnyFolder: true,
+              });
+              hasPreview = true;
+              uploadedPreviewBytes = validPreview.size;
+            } catch {
+              // Original uploaded safely; preview is best-effort
+            }
+          }
+        }
+
+        const totalAddedBytes = file.size + uploadedPreviewBytes;
         await env.DB.prepare(
           "UPDATE nas_shares SET total_uploaded_bytes = total_uploaded_bytes + ?, updated_at = datetime('now') WHERE id = ?"
         )
-          .bind(file.size, String(share.id))
+          .bind(totalAddedBytes, String(share.id))
           .run();
 
-        const nextTotal = currentUploadedBytes + file.size;
+        const nextTotal = currentUploadedBytes + totalAddedBytes;
         return json(
           {
             success: true,
             filename: uploaded.filename,
             subPath: safeSubPath ? `${safeSubPath}/${uploaded.filename}` : uploaded.filename,
             sizeBytes: file.size,
+            hasPreview,
             totalUploadedBytes: nextTotal,
             remainingBytes: Math.max(0, maxTotalBytes - nextTotal),
           },
@@ -2028,10 +2094,10 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       const rawSubPath = (url.searchParams.get('path') || '').trim();
       const safeSubPath = normalizeNasRelativePath(rawSubPath, true);
-      if (safeSubPath === null) return json({ error: 'Invalid folder path' }, 400);
+      if (safeSubPath === null || hasInternalPreviewSegment(safeSubPath)) return json({ error: 'Invalid folder path' }, 400);
 
       const targetFolder = resolvePathWithinRoot(formatted.rootPath, safeSubPath);
-      if (!targetFolder) return json({ error: 'Invalid folder path' }, 400);
+      if (!targetFolder || hasInternalPreviewSegment(targetFolder)) return json({ error: 'Invalid folder path' }, 400);
 
       if (!nasConfig.configured) {
         return json({ error: 'Gallery Temporarily Offline — Please Check Back Shortly', nasOffline: true }, 503);
@@ -2043,6 +2109,12 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           safeSubPath ? listNasFolder(nasConfig, formatted.rootPath) : Promise.resolve(null),
         ]);
 
+        const hasImages = rawEntries.some((item) => !item.isDirectory && isPreviewableImageName(item.name));
+        const previewEntries = hasImages
+          ? await listNasFolder(nasConfig, `${targetFolder}/${NAS_PREVIEW_SUBDIR}`).catch(() => [])
+          : [];
+        const previewNameSet = new Set(previewEntries.filter((p) => !p.isDirectory).map((p) => p.name));
+
         const pinQuery = pinTok ? `&pinToken=${encodeURIComponent(pinTok)}` : '';
         const encodedToken = encodeURIComponent(token);
 
@@ -2052,6 +2124,20 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         const entries = rawEntries.map((item) => {
           const subPath = toSubPath(item.path);
           const kind = classifyDriveKind(item.name, item.isDirectory);
+          const streamUrl = item.isDirectory
+            ? null
+            : `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}${pinQuery}`;
+          const hasPreview =
+            !item.isDirectory &&
+            isPreviewableImageName(item.name) &&
+            previewNameSet.has(getNasPreviewFilename(item.name));
+          const previewUrl = item.isDirectory
+            ? null
+            : hasPreview
+              ? `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}&preview=1${pinQuery}`
+              : kind === 'image'
+                ? streamUrl
+                : null;
           return {
             name: item.name,
             subPath,
@@ -2059,9 +2145,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
             isDirectory: item.isDirectory,
             modifiedAt: item.modifiedAt || null,
             kind,
-            streamUrl: item.isDirectory
-              ? null
-              : `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}${pinQuery}`,
+            previewUrl,
+            hasPreview,
+            streamUrl,
             downloadUrl: item.isDirectory
               ? null
               : `/api/share/${encodedToken}/file?path=${encodeURIComponent(subPath)}&download=1${pinQuery}`,
@@ -2123,17 +2209,37 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
       const rawPath = (url.searchParams.get('path') || '').trim();
       const normalized = normalizeNasRelativePath(rawPath, false);
-      if (!normalized) return json({ error: 'Invalid file path' }, 400);
+      if (!normalized || hasInternalPreviewSegment(normalized)) return json({ error: 'Invalid file path' }, 400);
 
       if (!nasConfig.configured) {
         return json({ error: 'NAS_API_KEY is not configured on the server.', nasOffline: true }, 503);
       }
 
       const download = url.searchParams.get('download') === '1';
+      const wantPreview = !download && url.searchParams.get('preview') === '1';
       const safeName = sanitizeNasFilename(normalized.split('/').pop() || 'file');
 
       try {
-        const upstream = await fetchOriginalFromNas(nasConfig, normalized, request.headers.get('Range'));
+        let upstream: Response | null = null;
+        let servedPreview = false;
+        let servedName = safeName;
+
+        if (wantPreview && isPreviewableImageName(safeName)) {
+          const previewLoc = getNasPreviewLocation(normalized);
+          if (previewLoc) {
+            const previewRes = await fetchOriginalFromNas(nasConfig, previewLoc.previewPath, null);
+            if (previewRes.ok) {
+              upstream = previewRes;
+              servedPreview = true;
+              servedName = previewLoc.previewFilename;
+            }
+          }
+        }
+
+        if (!upstream) {
+          upstream = await fetchOriginalFromNas(nasConfig, normalized, request.headers.get('Range'));
+        }
+
         if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
           return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
         }
@@ -2146,8 +2252,8 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
 
         const safeStream = resolveSafeStreamHeaders({
           upstreamContentType: upstream.headers.get('content-type'),
-          filename: safeName,
-          fallbackMime: guessMediaMime(safeName),
+          filename: servedName,
+          fallbackMime: servedPreview ? 'image/webp' : guessMediaMime(safeName),
           forceDownload: download,
         });
         const headers = new Headers();
@@ -2155,8 +2261,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         headers.set('X-Content-Type-Options', 'nosniff');
         headers.set('Cross-Origin-Resource-Policy', 'same-origin');
         headers.set('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
-        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${safeName}"`);
-        headers.set('Cache-Control', 'private, max-age=120');
+        headers.set('Content-Disposition', `${safeStream.disposition}; filename="${servedName}"`);
+        headers.set('Cache-Control', servedPreview ? 'private, max-age=86400' : 'private, max-age=120');
+        if (servedPreview) headers.set('X-Preview-Served', '1');
         const contentLength = upstream.headers.get('content-length');
         if (contentLength) headers.set('Content-Length', contentLength);
         const contentRange = upstream.headers.get('content-range');
@@ -3039,7 +3146,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       await ensureNasSharesTable(env.DB);
       const rawPath = (url.searchParams.get('path') || '').trim();
       const normalized = normalizeNasRelativePath(rawPath, true);
-      if (normalized === null) return json({ error: 'Invalid NAS folder path' }, 400);
+      if (normalized === null || hasInternalPreviewSegment(normalized)) return json({ error: 'Invalid NAS folder path' }, 400);
 
       if (!nasConfig.configured) {
         return json(
@@ -3055,11 +3162,30 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           signJwt({ role: 'admin_media' }, env, 60 * 60),
         ]);
 
+        const hasImages = rawEntries.some((item) => !item.isDirectory && isPreviewableImageName(item.name));
+        const previewDir = normalized ? `${normalized}/${NAS_PREVIEW_SUBDIR}` : NAS_PREVIEW_SUBDIR;
+        const previewEntries = hasImages ? await listNasFolder(nasConfig, previewDir).catch(() => []) : [];
+        const previewNameSet = new Set(previewEntries.filter((p) => !p.isDirectory).map((p) => p.name));
+
         const shares = shareRows.map(formatShareRow);
         const shareByRoot = new Map(shares.map((s) => [s.rootPath, s]));
 
         const entries = rawEntries.map((item) => {
           const kind = classifyDriveKind(item.name, item.isDirectory);
+          const streamUrl = item.isDirectory
+            ? null
+            : `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&mt=${encodeURIComponent(mediaToken)}`;
+          const hasPreview =
+            !item.isDirectory &&
+            isPreviewableImageName(item.name) &&
+            previewNameSet.has(getNasPreviewFilename(item.name));
+          const previewUrl = item.isDirectory
+            ? null
+            : hasPreview
+              ? `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&preview=1&mt=${encodeURIComponent(mediaToken)}`
+              : kind === 'image'
+                ? streamUrl
+                : null;
           return {
             name: item.name,
             path: item.path,
@@ -3067,9 +3193,9 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
             isDirectory: item.isDirectory,
             modifiedAt: item.modifiedAt || null,
             kind,
-            streamUrl: item.isDirectory
-              ? null
-              : `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&mt=${encodeURIComponent(mediaToken)}`,
+            previewUrl,
+            hasPreview,
+            streamUrl,
             downloadUrl: item.isDirectory
               ? null
               : `/api/admin/nas/file?path=${encodeURIComponent(item.path)}&download=1&mt=${encodeURIComponent(mediaToken)}`,
@@ -3099,12 +3225,14 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
       const body = (await request.json().catch(() => ({}))) as { parentPath?: string; name?: string };
       const parent = normalizeNasRelativePath(String(body.parentPath || ''), true);
-      if (parent === null) return json({ error: 'Invalid parent folder path' }, 400);
+      if (parent === null || hasInternalPreviewSegment(parent)) return json({ error: 'Invalid parent folder path' }, 400);
       const safeName = sanitizeNasFolderSegment(String(body.name || ''));
-      if (!safeName) return json({ error: 'Enter a valid folder name (letters, numbers, hyphens)' }, 400);
+      if (!safeName || safeName === NAS_PREVIEW_SUBDIR) {
+        return json({ error: 'Enter a valid folder name (letters, numbers, hyphens)' }, 400);
+      }
 
       const fullPath = parent ? `${parent}/${safeName}` : safeName;
-      if (!normalizeNasRelativePath(fullPath, false)) {
+      if (!normalizeNasRelativePath(fullPath, false) || hasInternalPreviewSegment(fullPath)) {
         return json({ error: 'Folder path is too deep or invalid' }, 400);
       }
 
@@ -3128,6 +3256,7 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
 
       const file = formData.get('file');
+      const previewField = formData.get('preview');
       const rawFolder = String(formData.get('folder') || '').trim();
       const rawFilename = String(formData.get('filename') || '').trim();
 
@@ -3136,13 +3265,24 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
 
       const safeFolder = normalizeNasRelativePath(rawFolder, true);
-      if (safeFolder === null) return json({ error: 'Invalid NAS destination folder' }, 400);
+      if (safeFolder === null || hasInternalPreviewSegment(safeFolder)) {
+        return json({ error: 'Invalid NAS destination folder' }, 400);
+      }
 
       const fallbackName = file instanceof File && file.name ? file.name : 'file.bin';
       const safeFilename = sanitizeNasFilename(rawFilename || fallbackName);
       const driveCheck = await validateAdminDriveUpload(file, safeFilename);
       if (!driveCheck.ok) {
         return json({ error: driveCheck.reason || 'Blocked file type or signature' }, 400);
+      }
+
+      let validPreview: Blob | null = null;
+      if (previewField instanceof Blob && previewField.size > 0 && isPreviewableImageName(safeFilename)) {
+        const previewCheck = await validateNasPreviewBlob(previewField);
+        if (!previewCheck.ok) {
+          return json({ error: previewCheck.reason || 'Invalid preview image' }, 400);
+        }
+        validPreview = previewField;
       }
 
       try {
@@ -3152,12 +3292,35 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           filename: safeFilename,
           allowAnyFolder: true,
         });
+
+        let hasPreview = false;
+        let previewSizeBytes: number | undefined;
+        if (validPreview) {
+          const previewLoc = getNasPreviewLocation(uploaded.relativePath);
+          if (previewLoc) {
+            try {
+              await uploadFileToNas(nasConfig, {
+                file: validPreview,
+                folder: previewLoc.previewDir,
+                filename: previewLoc.previewFilename,
+                allowAnyFolder: true,
+              });
+              hasPreview = true;
+              previewSizeBytes = validPreview.size;
+            } catch {
+              // Original uploaded safely; preview is best-effort
+            }
+          }
+        }
+
         return json(
           {
             success: true,
             filename: uploaded.filename,
             path: uploaded.relativePath,
             sizeBytes: uploaded.sizeBytes,
+            hasPreview,
+            previewSizeBytes,
             storage: 'nas',
           },
           201
@@ -3171,28 +3334,83 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       }
     }
 
+    if (method === 'POST' && pathname === '/admin/nas/preview') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      const formData = await request.formData().catch(() => null);
+      if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
+
+      const previewField = formData.get('preview');
+      const rawPath = String(formData.get('path') || '').trim();
+      const previewLoc = getNasPreviewLocation(rawPath);
+      if (!previewLoc) {
+        return json({ error: 'Invalid original image path' }, 400);
+      }
+      if (!(previewField instanceof Blob) || previewField.size === 0) {
+        return json({ error: 'Missing preview image' }, 400);
+      }
+      const previewCheck = await validateNasPreviewBlob(previewField);
+      if (!previewCheck.ok) {
+        return json({ error: previewCheck.reason || 'Invalid preview image' }, 400);
+      }
+
+      try {
+        const uploaded = await uploadFileToNas(nasConfig, {
+          file: previewField,
+          folder: previewLoc.previewDir,
+          filename: previewLoc.previewFilename,
+          allowAnyFolder: true,
+        });
+        return json(
+          {
+            success: true,
+            previewPath: uploaded.relativePath,
+            sizeBytes: previewField.size,
+          },
+          201
+        );
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Preview upload failed' }, 502);
+      }
+    }
+
     if (method === 'DELETE' && pathname === '/admin/nas/files') {
       if (!nasConfig.configured) {
         return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
       }
       const body = (await request.json().catch(() => ({}))) as { path?: string; isDirectory?: boolean };
       const targetPath = normalizeNasRelativePath(String(body.path || ''), false);
-      if (!targetPath) return json({ error: 'Invalid NAS path' }, 400);
+      if (!targetPath || hasInternalPreviewSegment(targetPath)) return json({ error: 'Invalid NAS path' }, 400);
 
       if (body.isDirectory) {
         const filesToDelete: string[] = [];
+        const previewDirsToDelete: string[] = [`${targetPath}/${NAS_PREVIEW_SUBDIR}`];
         try {
           const children = await listNasFolder(nasConfig, targetPath);
           for (const c of children) {
             if (c.isDirectory) {
+              previewDirsToDelete.push(`${c.path}/${NAS_PREVIEW_SUBDIR}`);
               const grandChildren = await listNasFolder(nasConfig, c.path).catch(() => []);
               for (const g of grandChildren) {
                 if (!g.isDirectory) filesToDelete.push(g.path);
+              }
+              const grandPreviews = await listNasFolder(nasConfig, `${c.path}/${NAS_PREVIEW_SUBDIR}`).catch(() => []);
+              for (const gp of grandPreviews) {
+                if (!gp.isDirectory) filesToDelete.push(gp.path);
               }
               filesToDelete.push(`${c.path}/.nas_folder`);
             } else {
               filesToDelete.push(c.path);
             }
+          }
+          const directPreviews = await listNasFolder(nasConfig, `${targetPath}/${NAS_PREVIEW_SUBDIR}`).catch(() => []);
+          for (const p of directPreviews) {
+            if (!p.isDirectory) filesToDelete.push(p.path);
           }
         } catch {
           // best-effort listing before cleanup
@@ -3201,11 +3419,18 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
         if (filesToDelete.length > 0) {
           await deleteNasFilesInBatches(nasConfig, filesToDelete, 3);
         }
+        for (const pDir of previewDirsToDelete) {
+          await deleteFileFromNas(nasConfig, pDir).catch(() => {});
+        }
         await deleteFileFromNas(nasConfig, targetPath);
         return json({ ok: true, deletedFiles: filesToDelete.length });
       }
 
       const ok = await deleteFileFromNas(nasConfig, targetPath);
+      const previewLoc = getNasPreviewLocation(targetPath);
+      if (previewLoc) {
+        await deleteFileFromNas(nasConfig, previewLoc.previewPath).catch(() => {});
+      }
       return json({ ok });
     }
 

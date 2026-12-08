@@ -568,13 +568,25 @@ export function uploadAdminNasFile(
   file: Blob,
   folder: string,
   filename: string,
-  onProgress?: (percent: number) => void
-): Promise<{ success: boolean; filename: string; path: string; sizeBytes: number; storage?: 'nas' | 'local' }> {
+  onProgress?: (percent: number) => void,
+  previewBlob?: Blob | null
+): Promise<{
+  success: boolean;
+  filename: string;
+  path: string;
+  sizeBytes: number;
+  hasPreview?: boolean;
+  previewSizeBytes?: number;
+  storage?: 'nas' | 'local';
+}> {
   return new Promise((resolve, reject) => {
     const form = new FormData();
     form.append('folder', folder);
     form.append('filename', filename);
     form.append('file', file, filename);
+    if (previewBlob && previewBlob.size > 0) {
+      form.append('preview', previewBlob, 'preview.webp');
+    }
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/admin/nas/upload', true);
@@ -598,6 +610,8 @@ export function uploadAdminNasFile(
         filename?: string;
         path?: string;
         sizeBytes?: number;
+        hasPreview?: boolean;
+        previewSizeBytes?: number;
         storage?: 'nas' | 'local';
       } = {};
       try {
@@ -612,6 +626,8 @@ export function uploadAdminNasFile(
           filename: parsed.filename || filename,
           path: parsed.path || (folder ? `${folder}/${filename}` : filename),
           sizeBytes: parsed.sizeBytes ?? file.size,
+          hasPreview: parsed.hasPreview,
+          previewSizeBytes: parsed.previewSizeBytes,
           storage: parsed.storage,
         });
       } else {
@@ -622,6 +638,43 @@ export function uploadAdminNasFile(
     xhr.onerror = () => reject(new Error('Network error while uploading to NAS Drive'));
     xhr.send(form);
   });
+}
+
+export async function uploadAdminNasPreview(
+  originalPath: string,
+  previewBlob: Blob
+): Promise<{ success: boolean; previewPath: string; sizeBytes: number }> {
+  const form = new FormData();
+  form.append('path', originalPath);
+  form.append('preview', previewBlob, 'preview.webp');
+
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (inMemoryAdminToken) {
+    headers.Authorization = `Bearer ${inMemoryAdminToken}`;
+  }
+
+  const res = await fetch('/api/admin/nas/preview', {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: form,
+  });
+  const parsed = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    success?: boolean;
+    previewPath?: string;
+    sizeBytes?: number;
+  };
+  if (!res.ok || !parsed.success) {
+    throw new Error(parsed.error || `Preview upload failed (${res.status})`);
+  }
+  return {
+    success: true,
+    previewPath: parsed.previewPath || '',
+    sizeBytes: parsed.sizeBytes ?? previewBlob.size,
+  };
 }
 
 export async function deleteAdminNasEntry(path: string, isDirectory: boolean): Promise<void> {
@@ -723,12 +776,14 @@ export function uploadPublicShareFile(
   file: Blob,
   subPath: string,
   filename: string,
-  onProgress?: (percent: number) => void
+  onProgress?: (percent: number) => void,
+  previewBlob?: Blob | null
 ): Promise<{
   success: boolean;
   filename: string;
   subPath: string;
   sizeBytes: number;
+  hasPreview?: boolean;
   totalUploadedBytes: number;
   remainingBytes: number;
 }> {
@@ -737,6 +792,9 @@ export function uploadPublicShareFile(
     form.append('subPath', subPath);
     form.append('filename', filename);
     form.append('file', file, filename);
+    if (previewBlob && previewBlob.size > 0) {
+      form.append('preview', previewBlob, 'preview.webp');
+    }
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/share/${encodeURIComponent(token)}/upload`, true);
@@ -760,6 +818,7 @@ export function uploadPublicShareFile(
         filename?: string;
         subPath?: string;
         sizeBytes?: number;
+        hasPreview?: boolean;
         totalUploadedBytes?: number;
         remainingBytes?: number;
       } = {};
@@ -775,6 +834,7 @@ export function uploadPublicShareFile(
           filename: parsed.filename || filename,
           subPath: parsed.subPath || filename,
           sizeBytes: parsed.sizeBytes ?? file.size,
+          hasPreview: parsed.hasPreview,
           totalUploadedBytes: parsed.totalUploadedBytes ?? 0,
           remainingBytes: parsed.remainingBytes ?? 0,
         });

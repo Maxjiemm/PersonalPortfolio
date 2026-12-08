@@ -25,6 +25,7 @@ import {
   Settings2,
   Share2,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -39,7 +40,9 @@ import {
   sanitizeClientFilename,
   updateAdminNasShare,
   uploadAdminNasFile,
+  uploadAdminNasPreview,
 } from '../../lib/api';
+import { generateNasPreviewImage } from '../../lib/watermark';
 import type { NasDriveEntry, NasShareRecord } from '../../types';
 import { useToast } from '../Toast';
 
@@ -48,7 +51,7 @@ interface UploadTask {
   file: File;
   filename: string;
   progress: number;
-  status: 'queued' | 'uploading' | 'done' | 'error';
+  status: 'queued' | 'preparing' | 'uploading' | 'done' | 'error';
   error?: string;
 }
 
@@ -95,6 +98,11 @@ export function NasDriveManager() {
 
   // Preview Lightbox Modal
   const [previewEntry, setPreviewEntry] = useState<NasDriveEntry | null>(null);
+  const [lightboxImageLoading, setLightboxImageLoading] = useState(false);
+
+  // Legacy Preview Backfill State
+  const [buildingPreviews, setBuildingPreviews] = useState(false);
+  const [previewBuildProgress, setPreviewBuildProgress] = useState({ current: 0, total: 0 });
 
   // Delete Entry Confirmation
   const [deleteTarget, setDeleteTarget] = useState<NasDriveEntry | null>(null);
@@ -157,9 +165,34 @@ export function NasDriveManager() {
   }, [entries, search]);
 
   const previewableMedia = useMemo(
-    () => filteredEntries.filter((e) => !e.isDirectory && (e.kind === 'image' || e.kind === 'video') && e.streamUrl),
+    () =>
+      filteredEntries.filter(
+        (e) => !e.isDirectory && (e.kind === 'image' || e.kind === 'video') && (e.previewUrl || e.streamUrl)
+      ),
     [filteredEntries]
   );
+
+  const missingPreviewEntries = useMemo(
+    () =>
+      entries.filter(
+        (e) =>
+          !e.isDirectory &&
+          e.kind === 'image' &&
+          e.hasPreview === false &&
+          Boolean(e.streamUrl) &&
+          /\.(jpe?g|png|webp|avif)$/i.test(e.name) &&
+          (e.size === 0 || e.size > 180 * 1024)
+      ),
+    [entries]
+  );
+
+  useEffect(() => {
+    if (previewEntry && previewEntry.kind === 'image') {
+      setLightboxImageLoading(true);
+    } else {
+      setLightboxImageLoading(false);
+    }
+  }, [previewEntry?.path]);
 
   // Keyboard navigation in media preview lightbox
   useEffect(() => {
@@ -223,12 +256,24 @@ export function NasDriveManager() {
 
     for (const task of tasks) {
       setUploadQueue((prev) =>
-        prev.map((item) => (item.id === task.id ? { ...item, status: 'uploading', progress: 5 } : item))
+        prev.map((item) => (item.id === task.id ? { ...item, status: 'preparing', progress: 4 } : item))
       );
       try {
-        await uploadAdminNasFile(task.file, destinationFolder, task.filename, (pct) => {
-          setUploadQueue((prev) => prev.map((item) => (item.id === task.id ? { ...item, progress: pct } : item)));
-        });
+        const preview = await generateNasPreviewImage(task.file, task.filename);
+        setUploadQueue((prev) =>
+          prev.map((item) => (item.id === task.id ? { ...item, status: 'uploading', progress: 12 } : item))
+        );
+        await uploadAdminNasFile(
+          task.file,
+          destinationFolder,
+          task.filename,
+          (pct) => {
+            setUploadQueue((prev) =>
+              prev.map((item) => (item.id === task.id ? { ...item, progress: Math.max(12, pct) } : item))
+            );
+          },
+          preview?.blob ?? null
+        );
         succeeded++;
         setUploadQueue((prev) =>
           prev.map((item) => (item.id === task.id ? { ...item, status: 'done', progress: 100 } : item))
@@ -248,12 +293,58 @@ export function NasDriveManager() {
     setUploading(false);
     await loadFolder(destinationFolder, true);
     if (failed === 0) {
-      showToast(`Uploaded ${succeeded} ${succeeded === 1 ? 'file' : 'files'} to NAS`, 'success');
+      showToast(`Uploaded ${succeeded} ${succeeded === 1 ? 'file' : 'files'} to NAS with fast previews`, 'success');
       window.setTimeout(() => {
         setUploadQueue((prev) => prev.filter((item) => item.status !== 'done'));
       }, 2600);
     } else {
       showToast(`Uploaded ${succeeded} file(s), ${failed} failed`, 'error');
+    }
+  };
+
+  const handleBuildMissingPreviews = async () => {
+    if (buildingPreviews || missingPreviewEntries.length === 0) return;
+    setBuildingPreviews(true);
+    const targets = [...missingPreviewEntries];
+    setPreviewBuildProgress({ current: 0, total: targets.length });
+    let created = 0;
+    let skipped = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      const entry = targets[i];
+      setPreviewBuildProgress({ current: i + 1, total: targets.length });
+      if (!entry.streamUrl) {
+        skipped++;
+        continue;
+      }
+      try {
+        const res = await fetch(entry.streamUrl, { credentials: 'include' });
+        if (!res.ok) {
+          skipped++;
+          continue;
+        }
+        const origBlob = await res.blob();
+        const preview = await generateNasPreviewImage(origBlob, entry.name);
+        if (!preview) {
+          skipped++;
+          continue;
+        }
+        await uploadAdminNasPreview(entry.path, preview.blob);
+        created++;
+      } catch {
+        skipped++;
+      }
+    }
+
+    setBuildingPreviews(false);
+    await loadFolder(currentPath, true);
+    if (created > 0) {
+      showToast(
+        `Generated ${created} fast ${created === 1 ? 'preview' : 'previews'}${skipped > 0 ? ` (${skipped} already compact)` : ''}`,
+        'success'
+      );
+    } else {
+      showToast('Existing images are already compact or could not be resized in browser', 'default');
     }
   };
 
@@ -638,6 +729,27 @@ export function NasDriveManager() {
                 </button>
               )}
 
+              {missingPreviewEntries.length > 0 && (
+                <button
+                  type="button"
+                  disabled={buildingPreviews || uploading}
+                  onClick={() => void handleBuildMissingPreviews()}
+                  title="Generate smaller WebP preview images for existing photos in this folder"
+                  className="inline-flex h-9 items-center gap-1.5 border border-[#DCD5CA] px-3 text-xs font-medium text-[#181715] hover:bg-[#F3EFE9] disabled:opacity-50 dark:border-[#2C2C32] dark:text-[#F5F3EE] dark:hover:bg-[#1E1E22]"
+                >
+                  {buildingPreviews ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {buildingPreviews
+                      ? `Previews ${previewBuildProgress.current}/${previewBuildProgress.total}…`
+                      : `Build Previews (${missingPreviewEntries.length})`}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
@@ -816,7 +928,9 @@ export function NasDriveManager() {
                         ? task.error || 'Failed'
                         : task.status === 'done'
                           ? 'Uploaded'
-                          : `${task.progress}%`}
+                          : task.status === 'preparing'
+                            ? 'Creating preview…'
+                            : `${task.progress}%`}
                     </span>
                   </div>
                   <div className="mt-1 h-1 w-full overflow-hidden bg-[#E6E0D6] dark:bg-[#26262A]">
@@ -935,11 +1049,12 @@ export function NasDriveManager() {
                           </span>
                         )}
                       </div>
-                    ) : entry.kind === 'image' && entry.streamUrl ? (
+                    ) : entry.kind === 'image' && (entry.previewUrl || entry.streamUrl) ? (
                       <img
-                        src={entry.streamUrl}
+                        src={entry.previewUrl || entry.streamUrl || ''}
                         alt={entry.name}
                         loading="lazy"
+                        decoding="async"
                         className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                       />
                     ) : entry.kind === 'video' ? (
@@ -1086,7 +1201,7 @@ export function NasDriveManager() {
       </div>
 
       {/* Inline Photo & Video Preview Lightbox Modal */}
-      {previewEntry && previewEntry.streamUrl && (
+      {previewEntry && (previewEntry.previewUrl || previewEntry.streamUrl) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/90 p-4">
           <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden border border-white/15 bg-[#0B0B0C]">
             <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3 text-white">
@@ -1094,6 +1209,7 @@ export function NasDriveManager() {
                 <p className="truncate font-mono text-xs">{previewEntry.name}</p>
                 <p className="font-mono text-[10px] text-white/60">
                   /{previewEntry.path} · {formatBytes(previewEntry.size)}
+                  {previewEntry.kind === 'image' && previewEntry.hasPreview ? ' · Fast preview (download for full size)' : ''}
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -1104,7 +1220,7 @@ export function NasDriveManager() {
                     className="inline-flex h-8 items-center gap-1.5 border border-white/20 px-3 text-xs text-white hover:bg-white/10"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    <span>Download</span>
+                    <span>{previewEntry.kind === 'image' ? 'Download Full Size' : 'Download'}</span>
                   </a>
                 )}
                 <button
@@ -1148,17 +1264,32 @@ export function NasDriveManager() {
               {previewEntry.kind === 'video' ? (
                 <video
                   key={previewEntry.streamUrl}
-                  src={previewEntry.streamUrl}
+                  src={previewEntry.streamUrl || ''}
                   controls
                   playsInline
                   className="max-h-[76vh] max-w-full"
                 />
               ) : (
-                <img
-                  src={previewEntry.streamUrl}
-                  alt={previewEntry.name}
-                  className="max-h-[76vh] max-w-full object-contain"
-                />
+                <>
+                  {lightboxImageLoading && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <Loader2 className="h-6 w-6 animate-spin text-white/70" />
+                    </div>
+                  )}
+                  <img
+                    key={previewEntry.previewUrl || previewEntry.streamUrl}
+                    ref={(el) => {
+                      if (el?.complete && el.naturalWidth > 0) setLightboxImageLoading(false);
+                    }}
+                    src={previewEntry.previewUrl || previewEntry.streamUrl || ''}
+                    alt={previewEntry.name}
+                    onLoad={() => setLightboxImageLoading(false)}
+                    onError={() => setLightboxImageLoading(false)}
+                    className={`max-h-[76vh] max-w-full object-contain transition-opacity duration-200 ${
+                      lightboxImageLoading ? 'opacity-0' : 'opacity-100'
+                    }`}
+                  />
+                </>
               )}
             </div>
           </div>

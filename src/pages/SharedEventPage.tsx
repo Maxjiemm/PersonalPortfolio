@@ -30,6 +30,7 @@ import {
   uploadPublicShareFile,
   verifyPublicSharePin,
 } from '../lib/api';
+import { generateNasPreviewImage } from '../lib/watermark';
 import type { PublicShareEntry, PublicShareInfo } from '../types';
 import { NasOfflineBanner } from '../components/NasOfflineBanner';
 import { useToast } from '../components/Toast';
@@ -39,7 +40,7 @@ interface GuestUploadTask {
   file: File;
   filename: string;
   progress: number;
-  status: 'queued' | 'uploading' | 'done' | 'error';
+  status: 'queued' | 'preparing' | 'uploading' | 'done' | 'error';
   error?: string;
 }
 
@@ -81,6 +82,7 @@ export function SharedEventPage() {
 
   // Media Lightbox state
   const [activeMedia, setActiveMedia] = useState<PublicShareEntry | null>(null);
+  const [lightboxImageLoading, setLightboxImageLoading] = useState(false);
 
   // Bulk ZIP Download state
   const [zipping, setZipping] = useState(false);
@@ -122,7 +124,7 @@ export function SharedEventPage() {
   }, [currentPath]);
 
   const mediaEntries = useMemo(
-    () => entries.filter((e) => !e.isDirectory && (e.kind === 'image' || e.kind === 'video') && e.streamUrl),
+    () => entries.filter((e) => !e.isDirectory && (e.kind === 'image' || e.kind === 'video') && (e.previewUrl || e.streamUrl)),
     [entries]
   );
 
@@ -135,6 +137,14 @@ export function SharedEventPage() {
     () => entries.filter((e) => !e.isDirectory && e.kind === 'image' && e.downloadUrl),
     [entries]
   );
+
+  useEffect(() => {
+    if (activeMedia && activeMedia.kind === 'image') {
+      setLightboxImageLoading(true);
+    } else {
+      setLightboxImageLoading(false);
+    }
+  }, [activeMedia?.subPath]);
 
   // Keyboard navigation in media lightbox
   useEffect(() => {
@@ -236,12 +246,25 @@ export function SharedEventPage() {
 
     for (const task of tasks) {
       setUploadQueue((prev) =>
-        prev.map((item) => (item.id === task.id ? { ...item, status: 'uploading', progress: 5 } : item))
+        prev.map((item) => (item.id === task.id ? { ...item, status: 'preparing', progress: 4 } : item))
       );
       try {
-        const res = await uploadPublicShareFile(token, task.file, targetSub, task.filename, (pct) => {
-          setUploadQueue((prev) => prev.map((item) => (item.id === task.id ? { ...item, progress: pct } : item)));
-        });
+        const preview = await generateNasPreviewImage(task.file, task.filename);
+        setUploadQueue((prev) =>
+          prev.map((item) => (item.id === task.id ? { ...item, status: 'uploading', progress: 12 } : item))
+        );
+        const res = await uploadPublicShareFile(
+          token,
+          task.file,
+          targetSub,
+          task.filename,
+          (pct) => {
+            setUploadQueue((prev) =>
+              prev.map((item) => (item.id === task.id ? { ...item, progress: Math.max(12, pct) } : item))
+            );
+          },
+          preview?.blob ?? null
+        );
         succeeded++;
         setShare((prev) =>
           prev
@@ -655,7 +678,9 @@ export function SharedEventPage() {
                               ? task.error || 'Failed'
                               : task.status === 'done'
                                 ? 'Shared'
-                                : `${task.progress}%`}
+                                : task.status === 'preparing'
+                                  ? 'Creating preview…'
+                                  : `${task.progress}%`}
                           </span>
                         </div>
                         <div className="mt-1 h-1 w-full overflow-hidden bg-[#E6E0D6] dark:bg-[#26262A]">
@@ -752,9 +777,10 @@ export function SharedEventPage() {
                         </div>
                       ) : (
                         <img
-                          src={item.streamUrl || ''}
+                          src={item.previewUrl || item.streamUrl || ''}
                           alt={item.name}
                           loading="lazy"
+                          decoding="async"
                           className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
                         />
                       )}
@@ -824,13 +850,18 @@ export function SharedEventPage() {
       </div>
 
       {/* Full-Screen Photo & Video Viewer Modal */}
-      {activeMedia && activeMedia.streamUrl && (
+      {activeMedia && (activeMedia.previewUrl || activeMedia.streamUrl) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/92 p-4">
           <div className="flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden border border-white/15 bg-[#0B0B0C]">
             <div className="flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3 text-white">
               <div className="min-w-0">
                 <p className="truncate font-mono text-xs">{activeMedia.name}</p>
-                <p className="font-mono text-[10px] text-white/60">{formatBytes(activeMedia.size)}</p>
+                <p className="font-mono text-[10px] text-white/60">
+                  {formatBytes(activeMedia.size)}
+                  {activeMedia.kind === 'image' && activeMedia.hasPreview
+                    ? ' · Fast preview — download for full resolution'
+                    : ''}
+                </p>
               </div>
               <div className="flex items-center gap-2">
                 {activeMedia.downloadUrl && (
@@ -887,18 +918,33 @@ export function SharedEventPage() {
               {activeMedia.kind === 'video' ? (
                 <video
                   key={activeMedia.streamUrl}
-                  src={activeMedia.streamUrl}
+                  src={activeMedia.streamUrl || ''}
                   controls
                   autoPlay
                   playsInline
                   className="max-h-[76vh] max-w-full"
                 />
               ) : (
-                <img
-                  src={activeMedia.streamUrl}
-                  alt={activeMedia.name}
-                  className="max-h-[76vh] max-w-full object-contain"
-                />
+                <>
+                  {lightboxImageLoading && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <Loader2 className="h-6 w-6 animate-spin text-white/70" />
+                    </div>
+                  )}
+                  <img
+                    key={activeMedia.previewUrl || activeMedia.streamUrl}
+                    ref={(el) => {
+                      if (el?.complete && el.naturalWidth > 0) setLightboxImageLoading(false);
+                    }}
+                    src={activeMedia.previewUrl || activeMedia.streamUrl || ''}
+                    alt={activeMedia.name}
+                    onLoad={() => setLightboxImageLoading(false)}
+                    onError={() => setLightboxImageLoading(false)}
+                    className={`max-h-[76vh] max-w-full object-contain transition-opacity duration-200 ${
+                      lightboxImageLoading ? 'opacity-0' : 'opacity-100'
+                    }`}
+                  />
+                </>
               )}
             </div>
           </div>
