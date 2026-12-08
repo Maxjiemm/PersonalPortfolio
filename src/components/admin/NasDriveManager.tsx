@@ -77,6 +77,7 @@ interface UploadTask {
   chunkIndex?: number;
   totalChunks?: number;
   finalizing?: boolean;
+  retrying?: boolean;
   gatewayChunkUnsupported?: boolean;
 }
 
@@ -967,7 +968,7 @@ export function NasDriveManager() {
             task.file,
             destinationFolder,
             task.filename,
-            ({ percent, chunkIndex, totalChunks, finalizing }) => {
+            ({ percent, chunkIndex, totalChunks, finalizing, retrying }) => {
               setUploadQueue((prev) =>
                 prev.map((item) =>
                   item.id === task.id
@@ -978,6 +979,7 @@ export function NasDriveManager() {
                         chunkIndex,
                         totalChunks,
                         finalizing: Boolean(finalizing),
+                        retrying: Boolean(retrying),
                       }
                     : item
                 )
@@ -1001,9 +1003,13 @@ export function NasDriveManager() {
           chunkedSucceeded++;
           setUploadQueue((prev) =>
             prev.map((item) =>
-              item.id === task.id ? { ...item, status: 'done', progress: 100, finalizing: false } : item
+              item.id === task.id
+                ? { ...item, status: 'done', progress: 100, finalizing: false, retrying: false }
+                : item
             )
           );
+          // Give Cloudflare & Termux a short breather between multi-hundred-MB videos
+          await new Promise((resolve) => window.setTimeout(resolve, 400));
         } catch (err) {
           failed++;
           const uploadErr = err as NasUploadError;
@@ -1018,12 +1024,14 @@ export function NasDriveManager() {
                     ...item,
                     status: 'error',
                     finalizing: false,
+                    retrying: false,
                     gatewayChunkUnsupported: unsupported,
                     error: err instanceof Error ? err.message : 'Chunked upload failed',
                   }
                 : item
             )
           );
+          await new Promise((resolve) => window.setTimeout(resolve, 500));
         }
         continue;
       }
@@ -1983,8 +1991,8 @@ export function NasDriveManager() {
                       {largeFileWarning.chunkedCount === 1
                         ? 'This file is'
                         : `These ${largeFileWarning.chunkedCount} files are`}{' '}
-                      being split automatically into <span className="font-mono font-medium">24 MB</span> chunks (up to{' '}
-                      <span className="font-mono font-medium">2 GB</span> max) and reassembled on your NAS Gateway.
+                      being split automatically into <span className="font-mono font-medium">8 MB</span> chunks (up to{' '}
+                      <span className="font-mono font-medium">2 GB</span> max) with automatic retry and reassembled on your NAS Gateway.
                     </p>
                   )}
                   {largeFileWarning.rejectedTooBig.length > 0 && (
@@ -2045,11 +2053,13 @@ export function NasDriveManager() {
                       ? 'Uploaded'
                       : task.status === 'preparing'
                         ? 'Creating preview…'
-                        : task.chunked && task.finalizing
-                          ? 'Finalizing on NAS…'
-                          : task.chunked && task.totalChunks
-                            ? `Chunk ${Math.min((task.chunkIndex ?? 0) + 1, task.totalChunks)}/${task.totalChunks} · ${task.progress}%`
-                            : `${task.progress}%`;
+                        : task.chunked && task.retrying && task.totalChunks
+                          ? `Retrying chunk ${Math.min((task.chunkIndex ?? 0) + 1, task.totalChunks)}/${task.totalChunks}…`
+                          : task.chunked && task.finalizing
+                            ? 'Finalizing on NAS…'
+                            : task.chunked && task.totalChunks
+                              ? `Chunk ${Math.min((task.chunkIndex ?? 0) + 1, task.totalChunks)}/${task.totalChunks} · ${task.progress}%`
+                              : `${task.progress}%`;
 
                 return (
                   <div key={task.id} className="text-[11px]">
@@ -2101,7 +2111,7 @@ export function NasDriveManager() {
                 </div>
                 <p className="max-w-2xl text-[11px] leading-relaxed text-[#6E685F] dark:text-[#9A958C]">
                   Paste this route into <span className="font-mono text-[#181715] dark:text-[#F5F3EE]">~/nas-gateway/server.js</span>{' '}
-                  on your Android phone and restart the gateway. It saves incoming 24 MB parts to disk, streams them back together on
+                  on your Android phone and restart the gateway. It saves incoming 8 MB parts to disk, streams them back together on
                   the final chunk, and uploads the assembled video or RAW file to your Buffalo NAS.
                 </p>
               </div>

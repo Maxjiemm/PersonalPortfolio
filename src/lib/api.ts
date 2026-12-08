@@ -565,7 +565,7 @@ export async function createAdminNasFolder(parentPath: string, name: string): Pr
 }
 
 export const NAS_SINGLE_UPLOAD_LIMIT_BYTES = 90 * 1024 * 1024; // 90 MB (safely below Cloudflare's 100 MB limit)
-export const NAS_CHUNK_SIZE_BYTES = 24 * 1024 * 1024; // 24 MB chunks
+export const NAS_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB chunks (stays far under Cloudflare Workers 128 MB RAM limit)
 export const NAS_MAX_CHUNKED_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max chunked upload
 
 export interface NasUploadError extends Error {
@@ -749,15 +749,36 @@ function sendSingleNasChunk(params: {
   });
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function isRetryableChunkError(err: unknown): boolean {
+  const e = err as NasUploadError | undefined;
+  if (!e) return false;
+  if (e.gatewayChunkUnsupported) return false;
+  if (e.status === 429 || e.status === 502 || e.status === 503 || e.status === 504) return true;
+  if (!e.status && /network error/i.test(e.message || '')) return true;
+  return false;
+}
+
 /**
- * Splits a large (>90 MB) file into 24 MB chunks and uploads sequentially via
- * `POST /api/admin/nas/upload/chunk`, bypassing Cloudflare's 100 MB single-request limit.
+ * Splits a large (>90 MB) file into 8 MB chunks and uploads sequentially via
+ * `POST /api/admin/nas/upload/chunk`, staying safely under both Cloudflare's
+ * 100 MB request cap and Workers' 128 MB isolate RAM limit, with automatic retry
+ * on transient 502/503/504 hiccups.
  */
 export async function uploadAdminNasFileChunked(
   file: Blob,
   folder: string,
   filename: string,
-  onProgress?: (info: { percent: number; chunkIndex: number; totalChunks: number; finalizing?: boolean }) => void
+  onProgress?: (info: {
+    percent: number;
+    chunkIndex: number;
+    totalChunks: number;
+    finalizing?: boolean;
+    retrying?: boolean;
+  }) => void
 ): Promise<{
   success: boolean;
   filename: string;
@@ -785,33 +806,66 @@ export async function uploadAdminNasFileChunked(
     const end = Math.min(file.size, start + NAS_CHUNK_SIZE_BYTES);
     const chunk = file.slice(start, end);
     const isFinalChunk = chunkIndex === totalChunks - 1;
+    const maxAttempts = isFinalChunk ? 2 : 4;
 
-    finalResult = await sendSingleNasChunk({
-      uploadId,
-      chunkIndex,
-      totalChunks,
-      totalSize: file.size,
-      folder,
-      filename,
-      chunk,
-      onChunkProgress: (loadedInChunk) => {
-        const totalLoaded = Math.min(file.size, uploadedBeforeChunk + loadedInChunk);
-        const rawPct = Math.round((totalLoaded / Math.max(1, file.size)) * 100);
-        // Reserve 99% while final chunk assembles & transfers over FTP to Buffalo NAS
-        const cappedPct = isFinalChunk && loadedInChunk >= chunk.size ? 99 : Math.min(99, rawPct);
-        onProgress?.({
-          percent: Math.max(1, cappedPct),
+    let attempt = 0;
+    while (true) {
+      attempt++;
+      const attemptStartedAt = Date.now();
+      try {
+        finalResult = await sendSingleNasChunk({
+          uploadId,
           chunkIndex,
           totalChunks,
-          finalizing: isFinalChunk && loadedInChunk >= chunk.size,
+          totalSize: file.size,
+          folder,
+          filename,
+          chunk,
+          onChunkProgress: (loadedInChunk) => {
+            const totalLoaded = Math.min(file.size, uploadedBeforeChunk + loadedInChunk);
+            const rawPct = Math.round((totalLoaded / Math.max(1, file.size)) * 100);
+            // Reserve 99% while final chunk assembles & transfers over FTP to Buffalo NAS
+            const cappedPct = isFinalChunk && loadedInChunk >= chunk.size ? 99 : Math.min(99, rawPct);
+            onProgress?.({
+              percent: Math.max(1, cappedPct),
+              chunkIndex,
+              totalChunks,
+              finalizing: isFinalChunk && loadedInChunk >= chunk.size,
+              retrying: false,
+            });
+          },
         });
-      },
-    });
+        break;
+      } catch (err) {
+        const elapsedMs = Date.now() - attemptStartedAt;
+        // For the final chunk, only retry if it failed quickly (e.g. Cloudflare 503 before FTP started)
+        const allowRetry =
+          attempt < maxAttempts &&
+          isRetryableChunkError(err) &&
+          (!isFinalChunk || elapsedMs < 15_000);
+        if (!allowRetry) throw err;
+
+        const backoffMs = Math.min(6000, 1500 * Math.pow(2, attempt - 1));
+        const pct = Math.max(1, Math.min(99, Math.round((uploadedBeforeChunk / Math.max(1, file.size)) * 100)));
+        onProgress?.({
+          percent: pct,
+          chunkIndex,
+          totalChunks,
+          finalizing: false,
+          retrying: true,
+        });
+        await sleepMs(backoffMs);
+      }
+    }
 
     uploadedBeforeChunk += chunk.size;
+    // Brief breather so Cloudflare Workers GC reclaims each 8 MB buffer cleanly
+    if (!isFinalChunk) {
+      await sleepMs(150);
+    }
   }
 
-  onProgress?.({ percent: 100, chunkIndex: totalChunks - 1, totalChunks, finalizing: false });
+  onProgress?.({ percent: 100, chunkIndex: totalChunks - 1, totalChunks, finalizing: false, retrying: false });
 
   return {
     success: true,

@@ -30,7 +30,7 @@ export const TERMUX_CHUNK_UPLOAD_SNIPPET = `// === Chunked Upload Route (>90 MB 
       !Number.isInteger(totalChunks) ||
       chunkIndex < 0 ||
       chunkIndex >= totalChunks ||
-      totalChunks > 100
+      totalChunks > 300
     ) {
       _fs.rmSync(req.file.path, { force: true });
       return res.status(400).json({ error: 'Invalid chunk index' });
@@ -74,7 +74,7 @@ export const TERMUX_CHUNK_UPLOAD_SNIPPET = `// === Chunked Upload Route (>90 MB 
       await withFtp(async (client) => {
         await client.ensureDir(targetDir);
         await client.uploadFrom(assembledPath, \`\${targetDir}/\${safeFileName}\`);
-      });
+      }, 180000);
 
       const stat = _fs.statSync(assembledPath);
       res.status(201).json({

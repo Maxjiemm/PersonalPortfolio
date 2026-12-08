@@ -7,10 +7,10 @@
 export const MAX_STUDIO_UPLOAD_BYTES = 95 * 1024 * 1024; // 95 MB Cloudflare Workers safe ceiling
 export const MAX_NAS_PREVIEW_BYTES = 5 * 1024 * 1024; // 5 MB strict ceiling for generated preview images
 export const NAS_CHUNK_THRESHOLD_BYTES = 90 * 1024 * 1024; // Switch to chunked uploads above 90 MB
-export const NAS_CHUNK_SIZE_BYTES = 24 * 1024 * 1024; // 24 MB per chunk (safely under 100 MB Cloudflare cap)
+export const NAS_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MB per chunk (keeps Cloudflare Workers well below 128 MB RAM cap)
 export const NAS_MAX_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB strict server-side ceiling per chunk
 export const NAS_MAX_CHUNKED_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max total file size
-export const NAS_MAX_CHUNKS = 100;
+export const NAS_MAX_CHUNKS = 300;
 export const CHUNK_UPLOAD_ID_RE = /^[a-f0-9]{16,40}$/;
 
 export const ALLOWED_STUDIO_IMAGE_EXT_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
