@@ -725,17 +725,10 @@ export async function uploadChunkToNas(
     throw err;
   }
 
-  if (res.status === 502 || res.status === 503 || res.status === 504) {
-    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
-      status?: number;
-      nasOffline?: boolean;
-    };
-    err.status = res.status;
-    err.nasOffline = true;
-    throw err;
-  }
-
-  const data = (await res.json().catch(() => ({}))) as {
+  const contentType = res.headers.get('content-type') || '';
+  const data = (
+    contentType.includes('application/json') ? await res.json().catch(() => ({})) : {}
+  ) as {
     ok?: boolean;
     success?: boolean;
     completed?: boolean;
@@ -747,6 +740,22 @@ export async function uploadChunkToNas(
     error?: string;
     message?: string;
   };
+
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    // If Termux itself returned a JSON error payload (e.g. FTP upload error), surface the real message
+    // instead of masking it as a Cloudflare Tunnel offline 503.
+    const gatewayMsg = data.error || data.message;
+    if (gatewayMsg) {
+      throw new Error(`NAS Gateway error: ${gatewayMsg}`);
+    }
+    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
+      status?: number;
+      nasOffline?: boolean;
+    };
+    err.status = res.status;
+    err.nasOffline = true;
+    throw err;
+  }
 
   if (!res.ok || data.success === false || data.ok === false) {
     throw new Error(data.error || data.message || `Chunked NAS upload failed (HTTP ${res.status})`);
