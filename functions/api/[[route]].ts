@@ -23,6 +23,8 @@ import {
   hasInternalPreviewSegment,
   isPreviewableImageName,
   listNasFolder,
+  moveDirectoryOnNas,
+  moveFileOnNas,
   normalizeNasRelativePath,
   probeNasAndTermuxTelemetry,
   resolvePathWithinRoot,
@@ -33,6 +35,7 @@ import {
 } from '../../lib/nasGateway';
 import {
   API_SECURITY_HEADERS,
+  BLOCKED_DANGEROUS_EXT_RE,
   MAX_STUDIO_UPLOAD_BYTES,
   extractClientIpFromHeaders,
   resolveSafeStreamHeaders,
@@ -3376,6 +3379,83 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
         }
         return json({ error: e.message || 'Preview upload failed' }, 502);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/move') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      await ensureNasSharesTable(env.DB);
+      const body = (await request.json().catch(() => ({}))) as {
+        path?: string;
+        isDirectory?: boolean;
+        destinationFolder?: string;
+        newName?: string;
+        autoDeduplicate?: boolean;
+      };
+
+      const sourcePath = normalizeNasRelativePath(String(body.path || ''), false);
+      if (!sourcePath || hasInternalPreviewSegment(sourcePath)) {
+        return json({ error: 'Invalid source NAS path' }, 400);
+      }
+      const destFolder = normalizeNasRelativePath(String(body.destinationFolder ?? ''), true);
+      if (destFolder === null || hasInternalPreviewSegment(destFolder)) {
+        return json({ error: 'Invalid destination NAS folder' }, 400);
+      }
+
+      const isDirectory = Boolean(body.isDirectory);
+      const rawNewName = typeof body.newName === 'string' && body.newName.trim() ? body.newName.trim() : undefined;
+
+      if (!isDirectory && rawNewName) {
+        const sanitizedTarget = sanitizeNasFilename(rawNewName);
+        if (BLOCKED_DANGEROUS_EXT_RE.test(sanitizedTarget)) {
+          return json({ error: 'This file extension is blocked for security reasons.' }, 400);
+        }
+      }
+
+      try {
+        const result = isDirectory
+          ? await moveDirectoryOnNas(nasConfig, {
+              sourcePath,
+              destinationFolder: destFolder,
+              newName: rawNewName,
+            })
+          : await moveFileOnNas(nasConfig, {
+              sourcePath,
+              destinationFolder: destFolder,
+              newFilename: rawNewName,
+              autoDeduplicate: body.autoDeduplicate !== false,
+            });
+
+        // Keep any active Shared Event Links synced if a shared folder or ancestor moved/renamed
+        if (result.moved && result.isDirectory && result.oldPath !== result.newPath) {
+          const { results: shareRows } = await env.DB.prepare('SELECT id, root_path FROM nas_shares').all<{
+            id: string;
+            root_path: string;
+          }>();
+          for (const row of shareRows) {
+            if (row.root_path === result.oldPath) {
+              await env.DB.prepare("UPDATE nas_shares SET root_path = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(result.newPath, row.id)
+                .run();
+            } else if (row.root_path.startsWith(`${result.oldPath}/`)) {
+              const updatedRoot = `${result.newPath}${row.root_path.slice(result.oldPath.length)}`;
+              await env.DB.prepare("UPDATE nas_shares SET root_path = ?, updated_at = datetime('now') WHERE id = ?")
+                .bind(updatedRoot, row.id)
+                .run();
+            }
+          }
+        }
+
+        return json({ ok: true, ...result });
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        const status = e.status && e.status >= 400 && e.status < 600 ? e.status : 400;
+        return json({ error: e.message || 'Unable to move item on NAS' }, status);
       }
     }
 

@@ -903,3 +903,367 @@ export async function deleteNasFilesInBatches(
     failed,
   };
 }
+
+export interface NasMoveResult {
+  moved: boolean;
+  oldPath: string;
+  newPath: string;
+  name: string;
+  isDirectory: boolean;
+  movedFilesCount: number;
+  skippedSameLocation?: boolean;
+}
+
+const gatewayRenameSupportCache = new Map<string, boolean>();
+
+/**
+ * Generates a collision-safe filename (e.g. `photo-2.jpg`) when moving files
+ * into a folder that already contains a file with the same name.
+ */
+export function resolveUniqueNasFilename(existingNamesLower: Set<string>, desiredName: string): string {
+  const safeDesired = sanitizeNasFilename(desiredName);
+  if (!existingNamesLower.has(safeDesired.toLowerCase())) {
+    return safeDesired;
+  }
+
+  const lastDot = safeDesired.lastIndexOf('.');
+  const hasExt = lastDot > 0 && lastDot < safeDesired.length - 1;
+  const stem = hasExt ? safeDesired.slice(0, lastDot) : safeDesired;
+  const ext = hasExt ? safeDesired.slice(lastDot) : '';
+
+  for (let i = 2; i <= 999; i++) {
+    const suffix = `-${i}`;
+    const maxStemLen = Math.max(1, 140 - ext.length - suffix.length);
+    const candidate = sanitizeNasFilename(`${stem.slice(0, maxStemLen)}${suffix}${ext}`);
+    if (!existingNamesLower.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  const tsSuffix = `-${Date.now().toString(36)}`;
+  const maxStemLen = Math.max(1, 140 - ext.length - tsSuffix.length);
+  return sanitizeNasFilename(`${stem.slice(0, maxStemLen)}${tsSuffix}${ext}`);
+}
+
+/**
+ * Attempts a fast server-side rename if the NAS gateway supports `POST /api/rename`.
+ * Caches unsupported gateways (404/405/501) so bulk moves skip unnecessary probes.
+ */
+async function tryFastGatewayRename(config: NasConfig, fromPath: string, toPath: string): Promise<boolean> {
+  if (gatewayRenameSupportCache.get(config.gatewayUrl) === false) {
+    return false;
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${config.gatewayUrl}/api/rename`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${config.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ from: fromPath, to: toPath }),
+      },
+      4_500
+    );
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      gatewayRenameSupportCache.set(config.gatewayUrl, false);
+      return false;
+    }
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; success?: boolean };
+    if (data.ok === true || data.success === true) {
+      gatewayRenameSupportCache.set(config.gatewayUrl, true);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Best-effort migration of a single image's companion `__previews/<name>.webp` file.
+ */
+async function moveCompanionPreviewOnNas(
+  config: NasConfig,
+  oldRelativePath: string,
+  newRelativePath: string
+): Promise<void> {
+  const oldPreview = getNasPreviewLocation(oldRelativePath);
+  const newPreview = getNasPreviewLocation(newRelativePath);
+  if (!oldPreview || !newPreview || oldPreview.previewPath === newPreview.previewPath) return;
+
+  try {
+    const previewRes = await fetchOriginalFromNas(config, oldPreview.previewPath, null);
+    if (!previewRes.ok) return;
+    const blob = await previewRes.blob();
+    if (!blob || blob.size === 0) return;
+    await uploadFileToNas(config, {
+      file: blob,
+      folder: newPreview.previewDir,
+      filename: newPreview.previewFilename,
+      allowAnyFolder: true,
+    });
+    await deleteFileFromNas(config, oldPreview.previewPath).catch(() => {});
+  } catch {
+    // Best-effort: never fail the primary move if preview migration fails
+  }
+}
+
+/**
+ * Moves or renames a single file on the Buffalo NAS Gateway.
+ * Uses fast `/api/rename` if supported, otherwise safely downloads -> uploads to destination
+ * -> verifies -> deletes source, and migrates companion `__previews/<name>.webp` when present.
+ */
+export async function moveFileOnNas(
+  config: NasConfig,
+  params: {
+    sourcePath: string;
+    destinationFolder: string;
+    newFilename?: string;
+    autoDeduplicate?: boolean;
+  }
+): Promise<NasMoveResult> {
+  if (!config.configured) {
+    throw new Error('NAS_API_KEY is not configured on the server.');
+  }
+
+  const safeSource = normalizeNasRelativePath(params.sourcePath, false);
+  if (!safeSource || hasInternalPreviewSegment(safeSource)) {
+    throw new Error('Invalid source file path.');
+  }
+  const safeDestFolder = normalizeNasRelativePath(params.destinationFolder || '', true);
+  if (safeDestFolder === null || hasInternalPreviewSegment(safeDestFolder)) {
+    throw new Error('Invalid destination folder path.');
+  }
+
+  const sourceFilename = safeSource.split('/').pop() || '';
+  const desiredFilename = params.newFilename ? sanitizeNasFilename(params.newFilename) : sanitizeNasFilename(sourceFilename);
+  if (!desiredFilename || isFolderMarkerFile(desiredFilename)) {
+    throw new Error('Invalid target filename.');
+  }
+
+  const initialDestPath = safeDestFolder ? `${safeDestFolder}/${desiredFilename}` : desiredFilename;
+  if (initialDestPath === safeSource) {
+    return {
+      moved: false,
+      oldPath: safeSource,
+      newPath: safeSource,
+      name: desiredFilename,
+      isDirectory: false,
+      movedFilesCount: 0,
+      skippedSameLocation: true,
+    };
+  }
+
+  // Check destination for collisions so we never silently overwrite an existing file
+  const destEntries = await listNasFolder(config, safeDestFolder).catch(() => []);
+  const existingNamesLower = new Set(destEntries.map((e) => e.name.toLowerCase()));
+  let finalFilename = desiredFilename;
+
+  if (existingNamesLower.has(desiredFilename.toLowerCase())) {
+    if (params.autoDeduplicate === false) {
+      const err = new Error(`An item named "${desiredFilename}" already exists in this folder.`) as Error & {
+        status?: number;
+      };
+      err.status = 409;
+      throw err;
+    }
+    finalFilename = resolveUniqueNasFilename(existingNamesLower, desiredFilename);
+  }
+
+  const finalDestPath = safeDestFolder ? `${safeDestFolder}/${finalFilename}` : finalFilename;
+  if (!normalizeNasRelativePath(finalDestPath, false) || hasInternalPreviewSegment(finalDestPath)) {
+    throw new Error('Destination path is too deep or invalid.');
+  }
+
+  const fastRenamed = await tryFastGatewayRename(config, safeSource, finalDestPath);
+  if (!fastRenamed) {
+    const upstream = await fetchOriginalFromNas(config, safeSource, null);
+    if (upstream.status === 502 || upstream.status === 503 || upstream.status === 504) {
+      const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
+        status?: number;
+        nasOffline?: boolean;
+      };
+      err.status = upstream.status;
+      err.nasOffline = true;
+      throw err;
+    }
+    if (upstream.status === 404) {
+      const err = new Error('Source file was not found on the NAS.') as Error & { status?: number };
+      err.status = 404;
+      throw err;
+    }
+    if (!upstream.ok) {
+      throw new Error(`Unable to read source file from NAS (HTTP ${upstream.status}).`);
+    }
+
+    const blob = await upstream.blob();
+    await uploadFileToNas(config, {
+      file: blob,
+      folder: safeDestFolder,
+      filename: finalFilename,
+      allowAnyFolder: true,
+    });
+    // Only delete original after destination upload succeeded
+    await deleteFileFromNas(config, safeSource);
+  }
+
+  // Migrate companion fast preview if applicable
+  if (isPreviewableImageName(sourceFilename) || isPreviewableImageName(finalFilename)) {
+    await moveCompanionPreviewOnNas(config, safeSource, finalDestPath);
+  }
+
+  return {
+    moved: true,
+    oldPath: safeSource,
+    newPath: finalDestPath,
+    name: finalFilename,
+    isDirectory: false,
+    movedFilesCount: 1,
+  };
+}
+
+/**
+ * Moves or renames a NAS folder (and up to 80 nested files/previews) safely.
+ * Refuses moving a folder into itself or any of its descendants.
+ */
+export async function moveDirectoryOnNas(
+  config: NasConfig,
+  params: {
+    sourcePath: string;
+    destinationFolder: string;
+    newName?: string;
+    maxFiles?: number;
+  }
+): Promise<NasMoveResult> {
+  if (!config.configured) {
+    throw new Error('NAS_API_KEY is not configured on the server.');
+  }
+
+  const safeSource = normalizeNasRelativePath(params.sourcePath, false);
+  if (!safeSource || hasInternalPreviewSegment(safeSource)) {
+    throw new Error('Invalid source folder path.');
+  }
+  const safeDestParent = normalizeNasRelativePath(params.destinationFolder || '', true);
+  if (safeDestParent === null || hasInternalPreviewSegment(safeDestParent)) {
+    throw new Error('Invalid destination folder path.');
+  }
+
+  const sourceName = safeSource.split('/').pop() || '';
+  const targetName = params.newName ? sanitizeNasFolderSegment(params.newName) : sanitizeNasFolderSegment(sourceName);
+  if (!targetName || targetName === NAS_PREVIEW_SUBDIR) {
+    throw new Error('Enter a valid folder name (letters, numbers, hyphens).');
+  }
+
+  const destPath = safeDestParent ? `${safeDestParent}/${targetName}` : targetName;
+  if (!normalizeNasRelativePath(destPath, false) || hasInternalPreviewSegment(destPath)) {
+    throw new Error('Destination folder path is too deep or invalid.');
+  }
+
+  if (destPath === safeSource) {
+    return {
+      moved: false,
+      oldPath: safeSource,
+      newPath: safeSource,
+      name: targetName,
+      isDirectory: true,
+      movedFilesCount: 0,
+      skippedSameLocation: true,
+    };
+  }
+
+  if (destPath.startsWith(`${safeSource}/`)) {
+    const err = new Error('Cannot move a folder into itself or one of its subfolders.') as Error & {
+      status?: number;
+    };
+    err.status = 400;
+    throw err;
+  }
+
+  // Prevent overwriting an existing folder with the same name
+  const destSiblings = await listNasFolder(config, safeDestParent).catch(() => []);
+  if (destSiblings.some((e) => e.name.toLowerCase() === targetName.toLowerCase())) {
+    const err = new Error(`A folder or file named "${targetName}" already exists in the destination.`) as Error & {
+      status?: number;
+    };
+    err.status = 409;
+    throw err;
+  }
+
+  const maxFiles = Math.max(1, Math.min(80, params.maxFiles ?? 60));
+  const filesToMove: Array<{ src: string; relDir: string; filename: string }> = [];
+  const subdirsToCreate: string[] = [destPath];
+  const dirsToCleanup: string[] = [];
+
+  const collectRecursive = async (dirPath: string, relPrefix: string, depth: number) => {
+    if (depth > 4) {
+      throw new Error('Folder nesting is too deep to move automatically.');
+    }
+    const items = await listNasFolder(config, dirPath);
+    for (const item of items) {
+      if (item.isDirectory) {
+        const nextRel = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+        subdirsToCreate.push(`${destPath}/${nextRel}`);
+        await collectRecursive(item.path, nextRel, depth + 1);
+      } else {
+        filesToMove.push({
+          src: item.path,
+          relDir: relPrefix,
+          filename: item.name,
+        });
+        if (filesToMove.length > maxFiles) {
+          throw new Error(
+            `This folder contains more than ${maxFiles} files. Move files in batches inside the folder first.`
+          );
+        }
+      }
+    }
+    dirsToCleanup.push(dirPath);
+  };
+
+  await collectRecursive(safeSource, '', 0);
+
+  // Create destination root & subdirectories first
+  for (const dir of subdirsToCreate) {
+    await createNasFolder(config, dir);
+  }
+
+  // Move each file (and its companion preview) sequentially
+  for (const item of filesToMove) {
+    const targetFolder = item.relDir ? `${destPath}/${item.relDir}` : destPath;
+    await moveFileOnNas(config, {
+      sourcePath: item.src,
+      destinationFolder: targetFolder,
+      newFilename: item.filename,
+      autoDeduplicate: false,
+    });
+  }
+
+  // Clean up old markers, preview directories, and empty directories bottom-up
+  for (const oldDir of dirsToCleanup) {
+    const oldPreviewDir = `${oldDir}/${NAS_PREVIEW_SUBDIR}`;
+    const leftoverPreviews = await listNasFolder(config, oldPreviewDir).catch(() => []);
+    if (leftoverPreviews.length > 0) {
+      await deleteNasFilesInBatches(
+        config,
+        leftoverPreviews.filter((p) => !p.isDirectory).map((p) => p.path),
+        3
+      );
+    }
+    await deleteFileFromNas(config, `${oldDir}/.nas_folder`).catch(() => {});
+    await deleteFileFromNas(config, oldPreviewDir).catch(() => {});
+    await deleteFileFromNas(config, oldDir).catch(() => {});
+  }
+
+  return {
+    moved: true,
+    oldPath: safeSource,
+    newPath: destPath,
+    name: targetName,
+    isDirectory: true,
+    movedFilesCount: filesToMove.length,
+  };
+}
+

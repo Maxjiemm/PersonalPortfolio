@@ -684,6 +684,28 @@ export async function deleteAdminNasEntry(path: string, isDirectory: boolean): P
   });
 }
 
+export async function moveAdminNasEntry(payload: {
+  path: string;
+  isDirectory?: boolean;
+  destinationFolder: string;
+  newName?: string;
+  autoDeduplicate?: boolean;
+}): Promise<{
+  ok: boolean;
+  moved: boolean;
+  oldPath: string;
+  newPath: string;
+  name: string;
+  isDirectory: boolean;
+  movedFilesCount: number;
+  skippedSameLocation?: boolean;
+}> {
+  return requestJson('/api/admin/nas/move', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchAdminNasShares(): Promise<NasShareRecord[]> {
   const res = await requestJson<{ shares: NasShareRecord[] }>('/api/admin/nas/shares');
   return res.shares;

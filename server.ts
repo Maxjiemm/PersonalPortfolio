@@ -21,9 +21,12 @@ import {
   isFolderMarkerFile,
   isPreviewableImageName,
   listNasFolder,
+  moveDirectoryOnNas,
+  moveFileOnNas,
   normalizeNasRelativePath,
   probeNasAndTermuxTelemetry,
   resolvePathWithinRoot,
+  resolveUniqueNasFilename,
   sanitizeNasFilename,
   sanitizeNasFolderSegment,
   uploadFileToNas,
@@ -32,6 +35,7 @@ import {
 } from './lib/nasGateway';
 import {
   API_SECURITY_HEADERS,
+  BLOCKED_DANGEROUS_EXT_RE,
   MAX_STUDIO_UPLOAD_BYTES,
   extractClientIpFromHeaders,
   resolveSafeStreamHeaders,
@@ -3838,6 +3842,175 @@ async function startServer() {
     }
     fs.mkdirSync(localDir, { recursive: true });
     res.status(201).json({ path: fullPath, name: safeName });
+  });
+
+  app.post('/api/admin/nas/move', requireAdmin, async (req, res) => {
+    const sourcePath = normalizeNasRelativePath(String(req.body?.path || ''), false);
+    if (!sourcePath || hasInternalPreviewSegment(sourcePath)) {
+      res.status(400).json({ error: 'Invalid source NAS path' });
+      return;
+    }
+    const destFolder = normalizeNasRelativePath(String(req.body?.destinationFolder ?? ''), true);
+    if (destFolder === null || hasInternalPreviewSegment(destFolder)) {
+      res.status(400).json({ error: 'Invalid destination NAS folder' });
+      return;
+    }
+
+    const isDirectory = Boolean(req.body?.isDirectory);
+    const rawNewName =
+      typeof req.body?.newName === 'string' && req.body.newName.trim() ? req.body.newName.trim() : undefined;
+
+    if (!isDirectory && rawNewName) {
+      const sanitizedTarget = sanitizeNasFilename(rawNewName);
+      if (BLOCKED_DANGEROUS_EXT_RE.test(sanitizedTarget)) {
+        res.status(400).json({ error: 'This file extension is blocked for security reasons.' });
+        return;
+      }
+    }
+
+    const syncMovedShares = (oldPath: string, newPath: string) => {
+      if (oldPath === newPath) return;
+      const shareRows = db.prepare('SELECT id, root_path FROM nas_shares').all() as Array<{
+        id: string;
+        root_path: string;
+      }>;
+      for (const row of shareRows) {
+        if (row.root_path === oldPath) {
+          db.prepare("UPDATE nas_shares SET root_path = ?, updated_at = datetime('now') WHERE id = ?").run(
+            newPath,
+            row.id
+          );
+        } else if (row.root_path.startsWith(`${oldPath}/`)) {
+          const updatedRoot = `${newPath}${row.root_path.slice(oldPath.length)}`;
+          db.prepare("UPDATE nas_shares SET root_path = ?, updated_at = datetime('now') WHERE id = ?").run(
+            updatedRoot,
+            row.id
+          );
+        }
+      }
+    };
+
+    const nasConfig = getCurrentNasConfig();
+    if (nasConfig.configured) {
+      try {
+        const result = isDirectory
+          ? await moveDirectoryOnNas(nasConfig, {
+              sourcePath,
+              destinationFolder: destFolder,
+              newName: rawNewName,
+            })
+          : await moveFileOnNas(nasConfig, {
+              sourcePath,
+              destinationFolder: destFolder,
+              newFilename: rawNewName,
+              autoDeduplicate: req.body?.autoDeduplicate !== false,
+            });
+        if (result.moved && result.isDirectory) {
+          syncMovedShares(result.oldPath, result.newPath);
+        }
+        res.json({ ok: true, ...result });
+        return;
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; status?: number };
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          res.status(503).json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true });
+          return;
+        }
+        const status = e.status && e.status >= 400 && e.status < 600 ? e.status : 400;
+        res.status(status).json({ error: e.message || 'Unable to move item on NAS' });
+        return;
+      }
+    }
+
+    // Local disk preview fallback
+    const localSrc = safeMediaPath(sourcePath);
+    if (!localSrc || !fs.existsSync(localSrc)) {
+      res.status(404).json({ error: 'Source file or folder not found' });
+      return;
+    }
+
+    const srcName = sourcePath.split('/').pop() || '';
+    const desiredName = isDirectory
+      ? rawNewName
+        ? sanitizeNasFolderSegment(rawNewName)
+        : sanitizeNasFolderSegment(srcName)
+      : rawNewName
+        ? sanitizeNasFilename(rawNewName)
+        : sanitizeNasFilename(srcName);
+
+    if (!desiredName || desiredName === NAS_PREVIEW_SUBDIR || isFolderMarkerFile(desiredName)) {
+      res.status(400).json({ error: 'Invalid target name' });
+      return;
+    }
+
+    const existingEntries = listLocalMediaFolder(destFolder);
+    const existingLower = new Set(existingEntries.map((e) => e.name.toLowerCase()));
+    let finalName = desiredName;
+    const tentativeDest = destFolder ? `${destFolder}/${desiredName}` : desiredName;
+
+    if (tentativeDest === sourcePath) {
+      res.json({
+        ok: true,
+        moved: false,
+        oldPath: sourcePath,
+        newPath: sourcePath,
+        name: desiredName,
+        isDirectory,
+        movedFilesCount: 0,
+        skippedSameLocation: true,
+      });
+      return;
+    }
+
+    if (isDirectory && tentativeDest.startsWith(`${sourcePath}/`)) {
+      res.status(400).json({ error: 'Cannot move a folder into itself or one of its subfolders.' });
+      return;
+    }
+
+    if (existingLower.has(desiredName.toLowerCase())) {
+      if (isDirectory || req.body?.autoDeduplicate === false) {
+        res.status(409).json({ error: `An item named "${desiredName}" already exists in this folder.` });
+        return;
+      }
+      finalName = resolveUniqueNasFilename(existingLower, desiredName);
+    }
+
+    const finalDestRel = destFolder ? `${destFolder}/${finalName}` : finalName;
+    if (!normalizeNasRelativePath(finalDestRel, false) || hasInternalPreviewSegment(finalDestRel)) {
+      res.status(400).json({ error: 'Destination path is too deep or invalid.' });
+      return;
+    }
+
+    const localDest = safeMediaPath(finalDestRel);
+    if (!localDest) {
+      res.status(400).json({ error: 'Invalid destination path' });
+      return;
+    }
+    fs.mkdirSync(path.dirname(localDest), { recursive: true });
+    fs.renameSync(localSrc, localDest);
+
+    if (!isDirectory) {
+      const oldPrev = getNasPreviewLocation(sourcePath);
+      const newPrev = getNasPreviewLocation(finalDestRel);
+      const localOldPrev = oldPrev ? safeMediaPath(oldPrev.previewPath) : null;
+      const localNewPrev = newPrev ? safeMediaPath(newPrev.previewPath) : null;
+      if (localOldPrev && localNewPrev && fs.existsSync(localOldPrev)) {
+        fs.mkdirSync(path.dirname(localNewPrev), { recursive: true });
+        fs.renameSync(localOldPrev, localNewPrev);
+      }
+    } else {
+      syncMovedShares(sourcePath, finalDestRel);
+    }
+
+    res.json({
+      ok: true,
+      moved: true,
+      oldPath: sourcePath,
+      newPath: finalDestRel,
+      name: finalName,
+      isDirectory,
+      movedFilesCount: 1,
+    });
   });
 
   app.delete('/api/admin/nas/files', requireAdmin, async (req, res) => {
