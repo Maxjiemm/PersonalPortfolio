@@ -654,6 +654,120 @@ export async function uploadFileToNas(
   };
 }
 
+export interface NasChunkUploadResult {
+  ok: boolean;
+  completed: boolean;
+  receivedChunks: number;
+  totalChunks: number;
+  filename?: string;
+  relativePath?: string;
+  sizeBytes?: number;
+}
+
+/**
+ * Forwards a single chunk (<= 24 MB) of a large file to the Buffalo NAS Gateway
+ * (`POST ${NAS_GATEWAY_URL}/api/upload-chunk`), which reassembles on Termux disk
+ * and streams to Buffalo NAS FTP on the final chunk.
+ */
+export async function uploadChunkToNas(
+  config: NasConfig,
+  params: {
+    uploadId: string;
+    chunkIndex: number;
+    totalChunks: number;
+    totalSize: number;
+    folder: string;
+    filename: string;
+    chunk: Blob;
+  }
+): Promise<NasChunkUploadResult> {
+  if (!config.configured) {
+    throw new Error('NAS_API_KEY is not configured on the server.');
+  }
+
+  const safeFolder = normalizeNasRelativePath(params.folder, true);
+  if (safeFolder === null || hasInternalPreviewSegment(safeFolder)) {
+    throw new Error('Invalid NAS upload folder.');
+  }
+  const safeFilename = sanitizeNasFilename(params.filename);
+  if (!safeFilename || isFolderMarkerFile(safeFilename)) {
+    throw new Error('Invalid upload filename.');
+  }
+
+  const form = new FormData();
+  form.append('uploadId', params.uploadId);
+  form.append('chunkIndex', String(params.chunkIndex));
+  form.append('totalChunks', String(params.totalChunks));
+  form.append('totalSize', String(params.totalSize));
+  if (safeFolder) form.append('folder', safeFolder);
+  form.append('filename', safeFilename);
+  form.append('chunk', params.chunk, `${safeFilename}.part${params.chunkIndex}`);
+
+  const isFinalChunk = params.chunkIndex === params.totalChunks - 1;
+  const res = await fetchWithTimeout(
+    `${config.gatewayUrl}/api/upload-chunk`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.apiKey}`,
+      },
+      body: form,
+    },
+    isFinalChunk ? 180_000 : 90_000
+  );
+
+  if (res.status === 404 || res.status === 405 || res.status === 501) {
+    const err = new Error(
+      'Your Termux NAS Gateway does not have the /api/upload-chunk route yet. Add the snippet below to ~/nas-gateway/server.js to upload files larger than 90 MB.'
+    ) as Error & { status?: number; gatewayChunkUnsupported?: boolean };
+    err.status = 501;
+    err.gatewayChunkUnsupported = true;
+    throw err;
+  }
+
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    const err = new Error('Buffalo NAS Gateway is temporarily unreachable.') as Error & {
+      status?: number;
+      nasOffline?: boolean;
+    };
+    err.status = res.status;
+    err.nasOffline = true;
+    throw err;
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    success?: boolean;
+    completed?: boolean;
+    receivedChunks?: number;
+    totalChunks?: number;
+    filename?: string;
+    relativePath?: string;
+    sizeBytes?: number;
+    error?: string;
+    message?: string;
+  };
+
+  if (!res.ok || data.success === false || data.ok === false) {
+    throw new Error(data.error || data.message || `Chunked NAS upload failed (HTTP ${res.status})`);
+  }
+
+  const completed = Boolean(data.completed ?? isFinalChunk);
+  const returnedFilename = data.filename ? sanitizeNasFilename(data.filename) : safeFilename;
+  const relativePath =
+    data.relativePath || (safeFolder ? `${safeFolder}/${returnedFilename}` : returnedFilename);
+
+  return {
+    ok: true,
+    completed,
+    receivedChunks: Number(data.receivedChunks ?? params.chunkIndex + 1),
+    totalChunks: Number(data.totalChunks ?? params.totalChunks),
+    filename: completed ? returnedFilename : undefined,
+    relativePath: completed ? relativePath : undefined,
+    sizeBytes: completed ? Number(data.sizeBytes ?? params.totalSize) : undefined,
+  };
+}
+
 /**
  * Creates a folder on the Buffalo NAS by uploading a tiny hidden marker file inside it
  * (compatible with the existing live NAS Gateway `/api/upload` endpoint without requiring server edits).

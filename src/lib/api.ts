@@ -564,6 +564,16 @@ export async function createAdminNasFolder(parentPath: string, name: string): Pr
   });
 }
 
+export const NAS_SINGLE_UPLOAD_LIMIT_BYTES = 90 * 1024 * 1024; // 90 MB (safely below Cloudflare's 100 MB limit)
+export const NAS_CHUNK_SIZE_BYTES = 24 * 1024 * 1024; // 24 MB chunks
+export const NAS_MAX_CHUNKED_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max chunked upload
+
+export interface NasUploadError extends Error {
+  status?: number;
+  gatewayChunkUnsupported?: boolean;
+  nasOffline?: boolean;
+}
+
 export function uploadAdminNasFile(
   file: Blob,
   folder: string,
@@ -631,13 +641,185 @@ export function uploadAdminNasFile(
           storage: parsed.storage,
         });
       } else {
-        reject(new Error(parsed.error || `Upload failed (${xhr.status})`));
+        const fallbackMsg =
+          xhr.status === 413
+            ? 'File is too large for a single upload (exceeds Cloudflare\'s 100 MB request limit).'
+            : `Upload failed (${xhr.status})`;
+        const err = new Error(parsed.error || fallbackMsg) as NasUploadError;
+        err.status = xhr.status;
+        err.nasOffline = parsed.nasOffline;
+        reject(err);
       }
     };
 
     xhr.onerror = () => reject(new Error('Network error while uploading to NAS Drive'));
     xhr.send(form);
   });
+}
+
+function generateChunkUploadId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function sendSingleNasChunk(params: {
+  uploadId: string;
+  chunkIndex: number;
+  totalChunks: number;
+  totalSize: number;
+  folder: string;
+  filename: string;
+  chunk: Blob;
+  onChunkProgress?: (loadedBytes: number) => void;
+}): Promise<{
+  completed: boolean;
+  filename?: string;
+  path?: string;
+  sizeBytes?: number;
+  storage?: 'nas' | 'local';
+}> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    form.append('uploadId', params.uploadId);
+    form.append('chunkIndex', String(params.chunkIndex));
+    form.append('totalChunks', String(params.totalChunks));
+    form.append('totalSize', String(params.totalSize));
+    form.append('folder', params.folder);
+    form.append('filename', params.filename);
+    form.append('chunk', params.chunk, `${params.filename}.part${params.chunkIndex}`);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/admin/nas/upload/chunk', true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    if (inMemoryAdminToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${inMemoryAdminToken}`);
+    }
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && params.onChunkProgress) {
+        params.onChunkProgress(Math.min(params.chunk.size, evt.loaded));
+      }
+    };
+
+    xhr.onload = () => {
+      let parsed: {
+        error?: string;
+        gatewayChunkUnsupported?: boolean;
+        nasOffline?: boolean;
+        ok?: boolean;
+        success?: boolean;
+        completed?: boolean;
+        filename?: string;
+        path?: string;
+        sizeBytes?: number;
+        storage?: 'nas' | 'local';
+      } = {};
+      try {
+        parsed = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        // ignore
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && (parsed.ok || parsed.success)) {
+        params.onChunkProgress?.(params.chunk.size);
+        resolve({
+          completed: Boolean(parsed.completed),
+          filename: parsed.filename,
+          path: parsed.path,
+          sizeBytes: parsed.sizeBytes,
+          storage: parsed.storage,
+        });
+      } else {
+        const fallbackMsg =
+          xhr.status === 413
+            ? 'Upload chunk exceeded server size limit (413).'
+            : `Chunk ${params.chunkIndex + 1}/${params.totalChunks} failed (${xhr.status})`;
+        const err = new Error(parsed.error || fallbackMsg) as NasUploadError;
+        err.status = xhr.status;
+        err.gatewayChunkUnsupported = Boolean(parsed.gatewayChunkUnsupported || xhr.status === 501);
+        err.nasOffline = parsed.nasOffline;
+        reject(err);
+      }
+    };
+
+    xhr.onerror = () =>
+      reject(new Error(`Network error while uploading chunk ${params.chunkIndex + 1} of ${params.totalChunks}`));
+    xhr.send(form);
+  });
+}
+
+/**
+ * Splits a large (>90 MB) file into 24 MB chunks and uploads sequentially via
+ * `POST /api/admin/nas/upload/chunk`, bypassing Cloudflare's 100 MB single-request limit.
+ */
+export async function uploadAdminNasFileChunked(
+  file: Blob,
+  folder: string,
+  filename: string,
+  onProgress?: (info: { percent: number; chunkIndex: number; totalChunks: number; finalizing?: boolean }) => void
+): Promise<{
+  success: boolean;
+  filename: string;
+  path: string;
+  sizeBytes: number;
+  storage?: 'nas' | 'local';
+}> {
+  if (file.size > NAS_MAX_CHUNKED_FILE_BYTES) {
+    throw new Error('File exceeds the 2 GB maximum chunked upload ceiling.');
+  }
+
+  const uploadId = generateChunkUploadId();
+  const totalChunks = Math.max(1, Math.ceil(file.size / NAS_CHUNK_SIZE_BYTES));
+  let uploadedBeforeChunk = 0;
+  let finalResult: {
+    completed: boolean;
+    filename?: string;
+    path?: string;
+    sizeBytes?: number;
+    storage?: 'nas' | 'local';
+  } | null = null;
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    const start = chunkIndex * NAS_CHUNK_SIZE_BYTES;
+    const end = Math.min(file.size, start + NAS_CHUNK_SIZE_BYTES);
+    const chunk = file.slice(start, end);
+    const isFinalChunk = chunkIndex === totalChunks - 1;
+
+    finalResult = await sendSingleNasChunk({
+      uploadId,
+      chunkIndex,
+      totalChunks,
+      totalSize: file.size,
+      folder,
+      filename,
+      chunk,
+      onChunkProgress: (loadedInChunk) => {
+        const totalLoaded = Math.min(file.size, uploadedBeforeChunk + loadedInChunk);
+        const rawPct = Math.round((totalLoaded / Math.max(1, file.size)) * 100);
+        // Reserve 99% while final chunk assembles & transfers over FTP to Buffalo NAS
+        const cappedPct = isFinalChunk && loadedInChunk >= chunk.size ? 99 : Math.min(99, rawPct);
+        onProgress?.({
+          percent: Math.max(1, cappedPct),
+          chunkIndex,
+          totalChunks,
+          finalizing: isFinalChunk && loadedInChunk >= chunk.size,
+        });
+      },
+    });
+
+    uploadedBeforeChunk += chunk.size;
+  }
+
+  onProgress?.({ percent: 100, chunkIndex: totalChunks - 1, totalChunks, finalizing: false });
+
+  return {
+    success: true,
+    filename: finalResult?.filename || filename,
+    path: finalResult?.path || (folder ? `${folder}/${filename}` : filename),
+    sizeBytes: finalResult?.sizeBytes ?? file.size,
+    storage: finalResult?.storage,
+  };
 }
 
 export async function uploadAdminNasPreview(

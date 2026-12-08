@@ -6,6 +6,12 @@
 
 export const MAX_STUDIO_UPLOAD_BYTES = 95 * 1024 * 1024; // 95 MB Cloudflare Workers safe ceiling
 export const MAX_NAS_PREVIEW_BYTES = 5 * 1024 * 1024; // 5 MB strict ceiling for generated preview images
+export const NAS_CHUNK_THRESHOLD_BYTES = 90 * 1024 * 1024; // Switch to chunked uploads above 90 MB
+export const NAS_CHUNK_SIZE_BYTES = 24 * 1024 * 1024; // 24 MB per chunk (safely under 100 MB Cloudflare cap)
+export const NAS_MAX_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MB strict server-side ceiling per chunk
+export const NAS_MAX_CHUNKED_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max total file size
+export const NAS_MAX_CHUNKS = 100;
+export const CHUNK_UPLOAD_ID_RE = /^[a-f0-9]{16,40}$/;
 
 export const ALLOWED_STUDIO_IMAGE_EXT_RE = /\.(jpe?g|png|webp|avif|gif)$/i;
 export const ALLOWED_PUBLIC_MEDIA_EXT_RE = /\.(jpe?g|png|webp|gif|heic|heif|mp4|mov|m4v|webm)$/i;
@@ -222,6 +228,39 @@ export async function validateAdminDriveUpload(blob: Blob, filename: string): Pr
 
   if (ALLOWED_STUDIO_IMAGE_EXT_RE.test(filename) || ALLOWED_PUBLIC_MEDIA_EXT_RE.test(filename)) {
     return verifyMediaMagicBytes(blob, filename, 'image-or-video');
+  }
+
+  return { ok: true, detectedType: 'application/octet-stream' };
+}
+
+/**
+ * Validates a single chunk of a large (>90 MB) Admin NAS Drive upload.
+ * Always enforces dangerous-extension blocking and per-chunk size cap, and inspects
+ * the binary magic-byte header on chunk 0 so disguised executables/HTML/SVG are rejected immediately.
+ */
+export async function validateAdminDriveChunk(
+  chunkBlob: Blob,
+  filename: string,
+  chunkIndex: number
+): Promise<MagicByteCheckResult> {
+  if (chunkBlob.size <= 0) {
+    return { ok: false, reason: 'Upload chunk is empty.' };
+  }
+  if (chunkBlob.size > NAS_MAX_CHUNK_BYTES) {
+    return { ok: false, reason: 'Upload chunk exceeds the 32 MB per-chunk ceiling.' };
+  }
+  if (BLOCKED_DANGEROUS_EXT_RE.test(filename)) {
+    return { ok: false, reason: 'Executable, script, HTML, and SVG files are blocked for NAS security.' };
+  }
+
+  if (chunkIndex === 0) {
+    const head = new Uint8Array(await chunkBlob.slice(0, 256).arrayBuffer());
+    if (containsDangerousLeadingPayload(head)) {
+      return { ok: false, reason: 'File content contains blocked executable or HTML/script signatures.' };
+    }
+    if (ALLOWED_STUDIO_IMAGE_EXT_RE.test(filename) || ALLOWED_PUBLIC_MEDIA_EXT_RE.test(filename)) {
+      return verifyMediaMagicBytes(chunkBlob, filename, 'image-or-video');
+    }
   }
 
   return { ok: true, detectedType: 'application/octet-stream' };

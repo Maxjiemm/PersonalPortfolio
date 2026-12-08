@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -34,11 +35,15 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  NAS_CHUNK_SIZE_BYTES,
+  NAS_MAX_CHUNKED_FILE_BYTES,
+  NAS_SINGLE_UPLOAD_LIMIT_BYTES,
   createAdminNasFolder,
   createAdminNasShare,
   deleteAdminNasEntry,
@@ -49,8 +54,11 @@ import {
   sanitizeClientFilename,
   updateAdminNasShare,
   uploadAdminNasFile,
+  uploadAdminNasFileChunked,
   uploadAdminNasPreview,
+  type NasUploadError,
 } from '../../lib/api';
+import { TERMUX_CHUNK_UPLOAD_SNIPPET } from '../../lib/nasSnippets';
 import { generateNasPreviewImage } from '../../lib/watermark';
 import type { NasDriveEntry, NasShareRecord } from '../../types';
 import { useToast } from '../Toast';
@@ -61,9 +69,22 @@ interface UploadTask {
   id: string;
   file: File;
   filename: string;
+  sizeBytes: number;
   progress: number;
   status: 'queued' | 'preparing' | 'uploading' | 'done' | 'error';
   error?: string;
+  chunked?: boolean;
+  chunkIndex?: number;
+  totalChunks?: number;
+  finalizing?: boolean;
+  gatewayChunkUnsupported?: boolean;
+}
+
+interface LargeFileWarningState {
+  chunkedCount: number;
+  largestName: string;
+  largestBytes: number;
+  rejectedTooBig: string[];
 }
 
 interface BatchActivityState {
@@ -173,10 +194,13 @@ export function NasDriveManager() {
   const [newFolderName, setNewFolderName] = useState('');
   const [creatingFolder, setCreatingFolder] = useState(false);
 
-  // Sequential Upload Queue
+  // Sequential Upload Queue & Large-File Chunked Warning
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [uploadQueue, setUploadQueue] = useState<UploadTask[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [largeFileWarning, setLargeFileWarning] = useState<LargeFileWarningState | null>(null);
+  const [showChunkSnippet, setShowChunkSnippet] = useState(false);
+  const [copiedChunkSnippet, setCopiedChunkSnippet] = useState(false);
 
   // Preview Lightbox Modal
   const [previewEntry, setPreviewEntry] = useState<NasDriveEntry | null>(null);
@@ -858,17 +882,62 @@ export function NasDriveManager() {
     }
   };
 
+  const handleCopyChunkSnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(TERMUX_CHUNK_UPLOAD_SNIPPET);
+      setCopiedChunkSnippet(true);
+      showToast('Termux /api/upload-chunk snippet copied', 'success');
+      window.setTimeout(() => setCopiedChunkSnippet(false), 2400);
+    } catch {
+      showToast('Clipboard blocked by browser', 'error');
+    }
+  };
+
   const enqueueFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList).filter((f) => f.size > 0);
     if (files.length === 0) return;
 
-    const tasks: UploadTask[] = files.map((file) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      file,
-      filename: sanitizeClientFilename(file.name),
-      progress: 0,
-      status: 'queued',
-    }));
+    const largeFiles = files.filter(
+      (f) => f.size > NAS_SINGLE_UPLOAD_LIMIT_BYTES && f.size <= NAS_MAX_CHUNKED_FILE_BYTES
+    );
+    const rejectedTooBig = files.filter((f) => f.size > NAS_MAX_CHUNKED_FILE_BYTES);
+
+    if (largeFiles.length > 0 || rejectedTooBig.length > 0) {
+      const largest = [...largeFiles, ...rejectedTooBig].sort((a, b) => b.size - a.size)[0];
+      setLargeFileWarning({
+        chunkedCount: largeFiles.length,
+        largestName: sanitizeClientFilename(largest.name),
+        largestBytes: largest.size,
+        rejectedTooBig: rejectedTooBig.map((f) => `${sanitizeClientFilename(f.name)} (${formatBytes(f.size)})`),
+      });
+    }
+
+    const tasks: UploadTask[] = files.map((file) => {
+      const safeName = sanitizeClientFilename(file.name);
+      if (file.size > NAS_MAX_CHUNKED_FILE_BYTES) {
+        return {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file,
+          filename: safeName,
+          sizeBytes: file.size,
+          progress: 0,
+          status: 'error',
+          error: 'Exceeds 2 GB web upload limit — transfer directly to NAS on your local network',
+        };
+      }
+      const isChunked = file.size > NAS_SINGLE_UPLOAD_LIMIT_BYTES;
+      return {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        filename: safeName,
+        sizeBytes: file.size,
+        progress: 0,
+        status: 'queued',
+        chunked: isChunked,
+        chunkIndex: isChunked ? 0 : undefined,
+        totalChunks: isChunked ? Math.ceil(file.size / NAS_CHUNK_SIZE_BYTES) : undefined,
+      };
+    });
 
     setUploadQueue((prev) => [...prev, ...tasks]);
     if (uploading) return;
@@ -876,9 +945,89 @@ export function NasDriveManager() {
     setUploading(true);
     let succeeded = 0;
     let failed = 0;
+    let chunkedSucceeded = 0;
     const destinationFolder = currentPath;
 
     for (const task of tasks) {
+      if (task.status === 'error') {
+        failed++;
+        continue;
+      }
+
+      if (task.chunked) {
+        setUploadQueue((prev) =>
+          prev.map((item) =>
+            item.id === task.id
+              ? { ...item, status: 'uploading', progress: 1, chunkIndex: 0, finalizing: false }
+              : item
+          )
+        );
+        try {
+          const uploaded = await uploadAdminNasFileChunked(
+            task.file,
+            destinationFolder,
+            task.filename,
+            ({ percent, chunkIndex, totalChunks, finalizing }) => {
+              setUploadQueue((prev) =>
+                prev.map((item) =>
+                  item.id === task.id
+                    ? {
+                        ...item,
+                        status: 'uploading',
+                        progress: percent,
+                        chunkIndex,
+                        totalChunks,
+                        finalizing: Boolean(finalizing),
+                      }
+                    : item
+                )
+              );
+            }
+          );
+
+          // Best-effort companion WebP preview for large images (>90 MB)
+          if (/\.(jpe?g|png|webp|avif)$/i.test(task.filename)) {
+            try {
+              const preview = await generateNasPreviewImage(task.file, task.filename);
+              if (preview?.blob) {
+                await uploadAdminNasPreview(uploaded.path, preview.blob);
+              }
+            } catch {
+              // Original file is already safely stored on NAS
+            }
+          }
+
+          succeeded++;
+          chunkedSucceeded++;
+          setUploadQueue((prev) =>
+            prev.map((item) =>
+              item.id === task.id ? { ...item, status: 'done', progress: 100, finalizing: false } : item
+            )
+          );
+        } catch (err) {
+          failed++;
+          const uploadErr = err as NasUploadError;
+          const unsupported = Boolean(uploadErr?.gatewayChunkUnsupported);
+          if (unsupported) {
+            setShowChunkSnippet(true);
+          }
+          setUploadQueue((prev) =>
+            prev.map((item) =>
+              item.id === task.id
+                ? {
+                    ...item,
+                    status: 'error',
+                    finalizing: false,
+                    gatewayChunkUnsupported: unsupported,
+                    error: err instanceof Error ? err.message : 'Chunked upload failed',
+                  }
+                : item
+            )
+          );
+        }
+        continue;
+      }
+
       setUploadQueue((prev) =>
         prev.map((item) => (item.id === task.id ? { ...item, status: 'preparing', progress: 4 } : item))
       );
@@ -917,12 +1066,19 @@ export function NasDriveManager() {
     setUploading(false);
     await loadFolder(destinationFolder, true);
     if (failed === 0) {
-      showToast(`Uploaded ${succeeded} ${succeeded === 1 ? 'file' : 'files'} to NAS with fast previews`, 'success');
+      showToast(
+        chunkedSucceeded > 0
+          ? `Uploaded ${succeeded} ${succeeded === 1 ? 'file' : 'files'} to NAS via chunked transfer`
+          : `Uploaded ${succeeded} ${succeeded === 1 ? 'file' : 'files'} to NAS with fast previews`,
+        'success'
+      );
       window.setTimeout(() => {
         setUploadQueue((prev) => prev.filter((item) => item.status !== 'done'));
       }, 2600);
-    } else {
+    } else if (succeeded > 0) {
       showToast(`Uploaded ${succeeded} file(s), ${failed} failed`, 'error');
+    } else {
+      showToast(`Upload failed for ${failed} ${failed === 1 ? 'file' : 'files'}`, 'error');
     }
   };
 
@@ -1810,6 +1966,59 @@ export function NasDriveManager() {
           )}
         </div>
 
+        {/* Large-File Cloudflare 100 MB Warning & Auto-Chunking Banner */}
+        {largeFileWarning && (
+          <div className="border border-[#E4C589] bg-[#FDF8EC] p-3.5 text-xs dark:border-[#533F17] dark:bg-[#1B160C]">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#B45309] dark:text-[#F59E0B]" />
+                <div className="space-y-1 text-[#5A4212] dark:text-[#EAD8B0]">
+                  <p className="font-medium text-[#181715] dark:text-[#F5F3EE]">
+                    Large file detected ({largeFileWarning.largestName} · {formatBytes(largeFileWarning.largestBytes)})
+                  </p>
+                  {largeFileWarning.chunkedCount > 0 && (
+                    <p className="leading-relaxed">
+                      Cloudflare caps single HTTP uploads at <span className="font-mono font-medium">100 MB</span> (which
+                      causes <span className="font-mono">413</span> errors).{' '}
+                      {largeFileWarning.chunkedCount === 1
+                        ? 'This file is'
+                        : `These ${largeFileWarning.chunkedCount} files are`}{' '}
+                      being split automatically into <span className="font-mono font-medium">24 MB</span> chunks (up to{' '}
+                      <span className="font-mono font-medium">2 GB</span> max) and reassembled on your NAS Gateway.
+                    </p>
+                  )}
+                  {largeFileWarning.rejectedTooBig.length > 0 && (
+                    <p className="leading-relaxed text-[#9F4A54] dark:text-[#E18993]">
+                      Skipped (over 2 GB browser limit): {largeFileWarning.rejectedTooBig.join(', ')}. Copy multi-gigabyte
+                      files directly to the Buffalo NAS over your local network.
+                    </p>
+                  )}
+                  {storageMode === 'nas' && largeFileWarning.chunkedCount > 0 && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setShowChunkSnippet((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 font-medium text-[#92400E] underline underline-offset-4 hover:text-[#181715] dark:text-[#F59E0B] dark:hover:text-[#F5F3EE]"
+                      >
+                        <Terminal className="h-3.5 w-3.5" />
+                        {showChunkSnippet ? 'Hide Termux /api/upload-chunk snippet' : 'Need the Termux /api/upload-chunk route?'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLargeFileWarning(null)}
+                aria-label="Dismiss large file notice"
+                className="inline-flex h-7 w-7 shrink-0 items-center justify-center text-[#7A6434] hover:text-[#181715] dark:text-[#C4AE7E] dark:hover:text-[#F5F3EE]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Active Sequential Upload Progress Bar */}
         {uploadQueue.length > 0 && (
           <div className="border border-[#E6E0D6] bg-[#FAF8F5] p-3.5 dark:border-[#26262A] dark:bg-[#111113]">
@@ -1827,40 +2036,97 @@ export function NasDriveManager() {
                 </button>
               )}
             </div>
-            <div className="space-y-2">
-              {uploadQueue.map((task) => (
-                <div key={task.id} className="text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-[#181715] dark:text-[#F5F3EE]">{task.filename}</span>
-                    <span
-                      className={`shrink-0 font-mono tabular-nums ${
-                        task.status === 'error'
-                          ? 'text-[#9F4A54] dark:text-[#E18993]'
-                          : task.status === 'done'
-                            ? 'text-[#15803D] dark:text-[#34D399]'
-                            : 'text-[#6E685F] dark:text-[#9A958C]'
-                      }`}
-                    >
-                      {task.status === 'error'
-                        ? task.error || 'Failed'
-                        : task.status === 'done'
-                          ? 'Uploaded'
-                          : task.status === 'preparing'
-                            ? 'Creating preview…'
-                            : `${task.progress}%`}
-                    </span>
+            <div className="space-y-2.5">
+              {uploadQueue.map((task) => {
+                const statusLabel =
+                  task.status === 'error'
+                    ? task.error || 'Failed'
+                    : task.status === 'done'
+                      ? 'Uploaded'
+                      : task.status === 'preparing'
+                        ? 'Creating preview…'
+                        : task.chunked && task.finalizing
+                          ? 'Finalizing on NAS…'
+                          : task.chunked && task.totalChunks
+                            ? `Chunk ${Math.min((task.chunkIndex ?? 0) + 1, task.totalChunks)}/${task.totalChunks} · ${task.progress}%`
+                            : `${task.progress}%`;
+
+                return (
+                  <div key={task.id} className="text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate font-mono text-[#181715] dark:text-[#F5F3EE]">{task.filename}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-[#8E887E] tabular-nums dark:text-[#7A756C]">
+                          {formatBytes(task.sizeBytes)}
+                          {task.chunked ? ' · chunked' : ''}
+                        </span>
+                      </div>
+                      <span
+                        className={`shrink-0 font-mono tabular-nums ${
+                          task.status === 'error'
+                            ? 'text-[#9F4A54] dark:text-[#E18993]'
+                            : task.status === 'done'
+                              ? 'text-[#15803D] dark:text-[#34D399]'
+                              : 'text-[#6E685F] dark:text-[#9A958C]'
+                        }`}
+                      >
+                        {statusLabel}
+                      </span>
+                    </div>
+                    <div className="mt-1 h-1 w-full overflow-hidden bg-[#E6E0D6] dark:bg-[#26262A]">
+                      <div
+                        className={`h-full transition-all ${
+                          task.status === 'error' ? 'bg-[#9F4A54]' : 'bg-[#181715] dark:bg-[#F5F3EE]'
+                        }`}
+                        style={{ width: `${task.status === 'error' ? 100 : task.progress}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="mt-1 h-1 w-full overflow-hidden bg-[#E6E0D6] dark:bg-[#26262A]">
-                    <div
-                      className={`h-full transition-all ${
-                        task.status === 'error' ? 'bg-[#9F4A54]' : 'bg-[#181715] dark:bg-[#F5F3EE]'
-                      }`}
-                      style={{ width: `${task.progress}%` }}
-                    />
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
+          </div>
+        )}
+
+        {/* Inline Termux Chunked Upload Route Setup Card (auto-opens on 501 or via banner link) */}
+        {showChunkSnippet && (
+          <div className="border border-[#DCD5CA] bg-[#FAF8F5] p-4 dark:border-[#2C2C32] dark:bg-[#111113]">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Terminal className="h-4 w-4 text-[#181715] dark:text-[#F5F3EE]" />
+                  <h4 className="text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">
+                    Enable Chunked Uploads (&gt;90 MB) on Termux NAS Gateway
+                  </h4>
+                </div>
+                <p className="max-w-2xl text-[11px] leading-relaxed text-[#6E685F] dark:text-[#9A958C]">
+                  Paste this route into <span className="font-mono text-[#181715] dark:text-[#F5F3EE]">~/nas-gateway/server.js</span>{' '}
+                  on your Android phone and restart the gateway. It saves incoming 24 MB parts to disk, streams them back together on
+                  the final chunk, and uploads the assembled video or RAW file to your Buffalo NAS.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleCopyChunkSnippet()}
+                  className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap border border-[#181715] bg-[#181715] px-3 text-[11px] font-medium text-[#FAF8F5] hover:bg-[#2B2926] dark:border-[#F5F3EE] dark:bg-[#F5F3EE] dark:text-[#0B0B0C] dark:hover:bg-[#E5E2DC]"
+                >
+                  {copiedChunkSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedChunkSnippet ? 'Copied' : 'Copy Snippet'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowChunkSnippet(false)}
+                  aria-label="Close Termux snippet"
+                  className="inline-flex h-8 w-8 items-center justify-center border border-[#DCD5CA] text-[#6E685F] hover:text-[#181715] dark:border-[#2C2C32] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <pre className="mt-3 max-h-64 overflow-auto border border-[#E6E0D6] bg-[#141416] p-3 font-mono text-[11px] leading-relaxed text-[#E8E4DC] dark:border-[#26262A]">
+              <code>{TERMUX_CHUNK_UPLOAD_SNIPPET}</code>
+            </pre>
           </div>
         )}
 

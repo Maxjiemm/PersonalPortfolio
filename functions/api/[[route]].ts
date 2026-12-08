@@ -30,15 +30,20 @@ import {
   resolvePathWithinRoot,
   sanitizeNasFilename,
   sanitizeNasFolderSegment,
+  uploadChunkToNas,
   uploadFileToNas,
   validateNasUploadFolder,
 } from '../../lib/nasGateway';
 import {
   API_SECURITY_HEADERS,
   BLOCKED_DANGEROUS_EXT_RE,
+  CHUNK_UPLOAD_ID_RE,
   MAX_STUDIO_UPLOAD_BYTES,
+  NAS_MAX_CHUNKS,
+  NAS_MAX_CHUNKED_FILE_BYTES,
   extractClientIpFromHeaders,
   resolveSafeStreamHeaders,
+  validateAdminDriveChunk,
   validateAdminDriveUpload,
   validateNasPreviewBlob,
   verifyMediaMagicBytes,
@@ -3334,6 +3339,87 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
           return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
         }
         return json({ error: e.message || 'NAS upload failed' }, 502);
+      }
+    }
+
+    if (method === 'POST' && pathname === '/admin/nas/upload/chunk') {
+      if (!nasConfig.configured) {
+        return json({ error: 'NAS_API_KEY secret is not configured.' }, 503);
+      }
+      const formData = await request.formData().catch(() => null);
+      if (!formData) return json({ error: 'Expected multipart/form-data body' }, 400);
+
+      const chunkField = formData.get('chunk');
+      const uploadId = String(formData.get('uploadId') || '').trim().toLowerCase();
+      const chunkIndex = Number(formData.get('chunkIndex'));
+      const totalChunks = Number(formData.get('totalChunks'));
+      const totalSize = Number(formData.get('totalSize'));
+      const rawFolder = String(formData.get('folder') || '').trim();
+      const rawFilename = String(formData.get('filename') || '').trim();
+
+      if (!CHUNK_UPLOAD_ID_RE.test(uploadId)) {
+        return json({ error: 'Invalid upload session ID' }, 400);
+      }
+      if (
+        !Number.isInteger(totalChunks) ||
+        totalChunks < 1 ||
+        totalChunks > NAS_MAX_CHUNKS ||
+        !Number.isInteger(chunkIndex) ||
+        chunkIndex < 0 ||
+        chunkIndex >= totalChunks
+      ) {
+        return json({ error: 'Invalid chunk index or chunk count' }, 400);
+      }
+      if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > NAS_MAX_CHUNKED_FILE_BYTES) {
+        return json({ error: 'File exceeds the 2 GB maximum chunked upload ceiling' }, 413);
+      }
+      if (!(chunkField instanceof Blob) || chunkField.size === 0) {
+        return json({ error: 'Missing or empty upload chunk' }, 400);
+      }
+
+      const safeFolder = normalizeNasRelativePath(rawFolder, true);
+      if (safeFolder === null || hasInternalPreviewSegment(safeFolder)) {
+        return json({ error: 'Invalid NAS destination folder' }, 400);
+      }
+      const safeFilename = sanitizeNasFilename(rawFilename || 'upload.bin');
+      const chunkCheck = await validateAdminDriveChunk(chunkField, safeFilename, chunkIndex);
+      if (!chunkCheck.ok) {
+        return json({ error: chunkCheck.reason || 'Blocked file type or signature' }, 400);
+      }
+
+      try {
+        const result = await uploadChunkToNas(nasConfig, {
+          uploadId,
+          chunkIndex,
+          totalChunks,
+          totalSize: Math.round(totalSize),
+          folder: safeFolder,
+          filename: safeFilename,
+          chunk: chunkField,
+        });
+        return json(
+          {
+            ok: true,
+            success: true,
+            completed: result.completed,
+            receivedChunks: result.receivedChunks,
+            totalChunks: result.totalChunks,
+            filename: result.filename || safeFilename,
+            path: result.relativePath || (safeFolder ? `${safeFolder}/${safeFilename}` : safeFilename),
+            sizeBytes: result.sizeBytes ?? Math.round(totalSize),
+            storage: 'nas',
+          },
+          result.completed ? 201 : 200
+        );
+      } catch (err) {
+        const e = err as Error & { nasOffline?: boolean; gatewayChunkUnsupported?: boolean; status?: number };
+        if (e.gatewayChunkUnsupported) {
+          return json({ error: e.message, gatewayChunkUnsupported: true }, 501);
+        }
+        if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+          return json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true }, 503);
+        }
+        return json({ error: e.message || 'Chunked NAS upload failed' }, 502);
       }
     }
 

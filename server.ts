@@ -29,6 +29,7 @@ import {
   resolveUniqueNasFilename,
   sanitizeNasFilename,
   sanitizeNasFolderSegment,
+  uploadChunkToNas,
   uploadFileToNas,
   validateNasUploadFolder,
   type NasFileEntry,
@@ -36,9 +37,13 @@ import {
 import {
   API_SECURITY_HEADERS,
   BLOCKED_DANGEROUS_EXT_RE,
+  CHUNK_UPLOAD_ID_RE,
   MAX_STUDIO_UPLOAD_BYTES,
+  NAS_MAX_CHUNKS,
+  NAS_MAX_CHUNKED_FILE_BYTES,
   extractClientIpFromHeaders,
   resolveSafeStreamHeaders,
+  validateAdminDriveChunk,
   validateAdminDriveUpload,
   validateNasPreviewBlob,
   verifyMediaMagicBytes,
@@ -1152,6 +1157,172 @@ async function startServer() {
         });
       } catch (err) {
         res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to parse multipart upload' });
+      }
+    }
+  );
+
+  // Admin NAS Drive Chunked Upload Proxy for >90 MB files (POST /api/admin/nas/upload/chunk)
+  app.post(
+    '/api/admin/nas/upload/chunk',
+    requireAdmin,
+    express.raw({ type: 'multipart/form-data', limit: '36mb' }),
+    async (req, res) => {
+      const contentType = String(req.headers['content-type'] || '');
+      if (!contentType.toLowerCase().includes('multipart/form-data')) {
+        res.status(400).json({ error: 'Expected multipart/form-data body' });
+        return;
+      }
+
+      try {
+        const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+        const formData = await new Response(rawBuf, { headers: { 'content-type': contentType } }).formData();
+        const chunkField = formData.get('chunk');
+        const uploadId = String(formData.get('uploadId') || '').trim().toLowerCase();
+        const chunkIndex = Number(formData.get('chunkIndex'));
+        const totalChunks = Number(formData.get('totalChunks'));
+        const totalSize = Number(formData.get('totalSize'));
+        const rawFolder = String(formData.get('folder') || '').trim();
+        const rawFilename = String(formData.get('filename') || '').trim();
+
+        if (!CHUNK_UPLOAD_ID_RE.test(uploadId)) {
+          res.status(400).json({ error: 'Invalid upload session ID' });
+          return;
+        }
+        if (
+          !Number.isInteger(totalChunks) ||
+          totalChunks < 1 ||
+          totalChunks > NAS_MAX_CHUNKS ||
+          !Number.isInteger(chunkIndex) ||
+          chunkIndex < 0 ||
+          chunkIndex >= totalChunks
+        ) {
+          res.status(400).json({ error: 'Invalid chunk index or chunk count' });
+          return;
+        }
+        if (!Number.isFinite(totalSize) || totalSize <= 0 || totalSize > NAS_MAX_CHUNKED_FILE_BYTES) {
+          res.status(413).json({ error: 'File exceeds the 2 GB maximum chunked upload ceiling' });
+          return;
+        }
+        if (!(chunkField instanceof Blob) || chunkField.size === 0) {
+          res.status(400).json({ error: 'Missing or empty upload chunk' });
+          return;
+        }
+
+        const safeFolder = normalizeNasRelativePath(rawFolder, true);
+        if (safeFolder === null || hasInternalPreviewSegment(safeFolder)) {
+          res.status(400).json({ error: 'Invalid NAS destination folder' });
+          return;
+        }
+        const safeFilename = sanitizeNasFilename(rawFilename || 'upload.bin');
+        const chunkCheck = await validateAdminDriveChunk(chunkField, safeFilename, chunkIndex);
+        if (!chunkCheck.ok) {
+          res.status(400).json({ error: chunkCheck.reason || 'Blocked file type or signature' });
+          return;
+        }
+
+        const nasConfig = getCurrentNasConfig();
+        if (nasConfig.configured) {
+          try {
+            const result = await uploadChunkToNas(nasConfig, {
+              uploadId,
+              chunkIndex,
+              totalChunks,
+              totalSize: Math.round(totalSize),
+              folder: safeFolder,
+              filename: safeFilename,
+              chunk: chunkField,
+            });
+            res.status(result.completed ? 201 : 200).json({
+              ok: true,
+              success: true,
+              completed: result.completed,
+              receivedChunks: result.receivedChunks,
+              totalChunks: result.totalChunks,
+              filename: result.filename || safeFilename,
+              path: result.relativePath || (safeFolder ? `${safeFolder}/${safeFilename}` : safeFilename),
+              sizeBytes: result.sizeBytes ?? Math.round(totalSize),
+              storage: 'nas',
+            });
+            return;
+          } catch (err) {
+            const e = err as Error & { nasOffline?: boolean; gatewayChunkUnsupported?: boolean; status?: number };
+            if (e.gatewayChunkUnsupported) {
+              res.status(501).json({ error: e.message, gatewayChunkUnsupported: true });
+              return;
+            }
+            if (e.nasOffline || e.status === 502 || e.status === 503 || e.status === 504) {
+              res.status(503).json({ error: 'Buffalo NAS Gateway is temporarily unreachable.', nasOffline: true });
+              return;
+            }
+            res.status(502).json({ error: e.message || 'Chunked NAS upload failed' });
+            return;
+          }
+        }
+
+        // Local disk reassembly fallback (strictly confined under DATA_DIR/.nas_chunks/<uploadId>)
+        const chunkRoot = path.resolve(DATA_DIR, '.nas_chunks');
+        const sessionDir = path.resolve(chunkRoot, uploadId);
+        if (!sessionDir.startsWith(`${chunkRoot}${path.sep}`)) {
+          res.status(400).json({ error: 'Invalid upload session path' });
+          return;
+        }
+        fs.mkdirSync(sessionDir, { recursive: true });
+        const partFile = path.join(sessionDir, `part-${String(chunkIndex).padStart(5, '0')}`);
+        fs.writeFileSync(partFile, Buffer.from(await chunkField.arrayBuffer()));
+
+        const isFinal = chunkIndex === totalChunks - 1;
+        if (!isFinal) {
+          res.json({
+            ok: true,
+            success: true,
+            completed: false,
+            receivedChunks: chunkIndex + 1,
+            totalChunks,
+            storage: 'local',
+          });
+          return;
+        }
+
+        const relPath = safeFolder ? `${safeFolder}/${safeFilename}` : safeFilename;
+        const target = safeMediaPath(relPath);
+        if (!target) {
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+          res.status(400).json({ error: 'Invalid upload destination' });
+          return;
+        }
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+
+        // Verify all chunks exist and assemble sequentially without holding entire file in RAM
+        let assembledBytes = 0;
+        const outFd = fs.openSync(target, 'w');
+        try {
+          for (let i = 0; i < totalChunks; i++) {
+            const p = path.join(sessionDir, `part-${String(i).padStart(5, '0')}`);
+            if (!fs.existsSync(p)) {
+              throw new Error(`Missing upload chunk ${i + 1} of ${totalChunks}`);
+            }
+            const buf = fs.readFileSync(p);
+            fs.writeSync(outFd, buf);
+            assembledBytes += buf.length;
+          }
+        } finally {
+          fs.closeSync(outFd);
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+        }
+
+        res.status(201).json({
+          ok: true,
+          success: true,
+          completed: true,
+          receivedChunks: totalChunks,
+          totalChunks,
+          filename: safeFilename,
+          path: relPath,
+          sizeBytes: assembledBytes,
+          storage: 'local',
+        });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to parse chunk upload' });
       }
     }
   );

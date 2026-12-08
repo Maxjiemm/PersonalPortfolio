@@ -50,6 +50,7 @@ import {
   sendAdminNasTestAlert,
   updateAdminNasAlertConfig,
 } from '../../lib/api';
+import { TERMUX_CHUNK_UPLOAD_SNIPPET } from '../../lib/nasSnippets';
 import type { NasActiveAlert, NasAlertConfig, NasAlertLogItem, NasTelemetryResponse } from '../../types';
 import { useToast } from '../Toast';
 import { BatteryDischargeHistoryChart } from './BatteryDischargeHistoryChart';
@@ -66,7 +67,7 @@ interface LatencyPoint {
 }
 
 type ViewMode = 'simple' | 'advanced';
-type HelperTab = 'system' | 'ftp' | 'watchdog';
+type HelperTab = 'system' | 'ftp' | 'chunks' | 'watchdog';
 
 const VIEW_MODE_STORAGE_KEY = 'mwac_nas_view_mode';
 
@@ -502,7 +503,13 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
 
   const handleCopySnippet = async (which: HelperTab) => {
     const content =
-      which === 'system' ? TERMUX_SYSTEM_SNIPPET : which === 'ftp' ? FTP_QUEUE_SNIPPET : WATCHDOG_SNIPPET;
+      which === 'system'
+        ? TERMUX_SYSTEM_SNIPPET
+        : which === 'ftp'
+          ? FTP_QUEUE_SNIPPET
+          : which === 'chunks'
+            ? TERMUX_CHUNK_UPLOAD_SNIPPET
+            : WATCHDOG_SNIPPET;
     try {
       await navigator.clipboard.writeText(content);
       setCopiedTab(which);
@@ -511,7 +518,9 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
           ? 'Termux /api/system snippet copied'
           : which === 'ftp'
             ? 'withFtp() concurrency queue patch copied'
-            : '24/7 Termux watchdog script copied',
+            : which === 'chunks'
+              ? 'Termux /api/upload-chunk snippet copied'
+              : '24/7 Termux watchdog script copied',
         'success'
       );
       window.setTimeout(() => setCopiedTab(null), 2200);
@@ -1604,7 +1613,7 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                     >
                       <span className="inline-flex items-center gap-2">
                         <Terminal className="h-3.5 w-3.5 text-[#6E685F] dark:text-[#9A958C]" />
-                        <span>Termux Gateway Snippets (/api/system, FTP Queue &amp; 24/7 Watchdog)</span>
+                        <span>Termux Gateway Snippets (/api/system, Chunked Uploads, FTP Queue &amp; Watchdog)</span>
                       </span>
                       {showHelpers ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
                     </button>
@@ -1623,6 +1632,17 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                               }`}
                             >
                               /api/system Telemetry
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setHelperTab('chunks')}
+                              className={`whitespace-nowrap px-3 py-1.5 text-[11px] font-medium transition-colors ${
+                                helperTab === 'chunks'
+                                  ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#26262C] dark:text-[#F5F3EE]'
+                                  : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
+                              }`}
+                            >
+                              /api/upload-chunk (&gt;90 MB)
                             </button>
                             <button
                               type="button"
@@ -1666,9 +1686,11 @@ export function NasTelemetryModal({ open, onClose, onTelemetryUpdated }: NasTele
                           <code>
                             {helperTab === 'system'
                               ? TERMUX_SYSTEM_SNIPPET
-                              : helperTab === 'ftp'
-                                ? FTP_QUEUE_SNIPPET
-                                : WATCHDOG_SNIPPET}
+                              : helperTab === 'chunks'
+                                ? TERMUX_CHUNK_UPLOAD_SNIPPET
+                                : helperTab === 'ftp'
+                                  ? FTP_QUEUE_SNIPPET
+                                  : WATCHDOG_SNIPPET}
                           </code>
                         </pre>
                       </div>
