@@ -1,4 +1,5 @@
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './components/Toast';
 import { Navbar } from './components/Navbar';
@@ -11,27 +12,56 @@ import { DeliveryGalleryPage } from './pages/DeliveryGalleryPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { SharedEventPage } from './pages/SharedEventPage';
 
+const SlideStudioPage = lazy(() => import('./studio/SlideStudioApp'));
+
+function AppShell() {
+  const location = useLocation();
+  const isStandaloneStudio =
+    location.pathname === '/studio' || location.pathname.startsWith('/studio/');
+
+  if (isStandaloneStudio) {
+    return (
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-[#FAF8F5] font-serif text-xl text-[#6E685F] dark:bg-[#0B0B0C] dark:text-[#9A958C]">
+            Loading Slide Studio…
+          </div>
+        }
+      >
+        <Routes>
+          <Route path="/studio" element={<SlideStudioPage />} />
+          <Route path="/studio/*" element={<Navigate to="/studio" replace />} />
+        </Routes>
+      </Suspense>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#FAF8F5] text-[#181715] transition-colors duration-200 dark:bg-[#0B0B0C] dark:text-[#F5F3EE]">
+      <Navbar />
+      <main className="flex-1">
+        <Routes>
+          <Route path="/" element={<PortfolioPage />} />
+          <Route path="/galleries" element={<GalleriesDirectoryPage />} />
+          <Route path="/bookings" element={<BookingsPage />} />
+          <Route path="/g/:slug" element={<ProofingGalleryPage />} />
+          <Route path="/deliver/:deliveryToken" element={<DeliveryGalleryPage />} />
+          <Route path="/share/:token" element={<SharedEventPage />} />
+          <Route path="/admin" element={<AdminDashboardPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </main>
+      <Footer />
+    </div>
+  );
+}
+
 export default function App() {
   return (
     <ThemeProvider>
       <ToastProvider>
         <BrowserRouter>
-          <div className="flex min-h-screen flex-col bg-[#FAF8F5] text-[#181715] transition-colors duration-200 dark:bg-[#0B0B0C] dark:text-[#F5F3EE]">
-            <Navbar />
-            <main className="flex-1">
-              <Routes>
-                <Route path="/" element={<PortfolioPage />} />
-                <Route path="/galleries" element={<GalleriesDirectoryPage />} />
-                <Route path="/bookings" element={<BookingsPage />} />
-                <Route path="/g/:slug" element={<ProofingGalleryPage />} />
-                <Route path="/deliver/:deliveryToken" element={<DeliveryGalleryPage />} />
-                <Route path="/share/:token" element={<SharedEventPage />} />
-                <Route path="/admin" element={<AdminDashboardPage />} />
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
-            </main>
-            <Footer />
-          </div>
+          <AppShell />
         </BrowserRouter>
       </ToastProvider>
     </ThemeProvider>
