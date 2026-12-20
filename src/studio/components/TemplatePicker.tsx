@@ -54,9 +54,8 @@ export function TemplatePicker({
           title={template.name}
         >
           <span
-            className={`template-preview span-${template.span}`}
+            className={`template-preview span-${template.span}${template.backgroundColor ? ' has-matte-bg' : ''}`}
             aria-hidden="true"
-            style={{ backgroundColor: template.backgroundColor ?? 'var(--preview-bg)' }}
           >
             {template.cells.map((cell) => (
               <span

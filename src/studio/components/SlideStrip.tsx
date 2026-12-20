@@ -22,6 +22,7 @@ import { TextInlineEditor } from './TextInlineEditor';
 import { PHOTO_DRAG_TYPE, type PhotoAsset } from './PhotoTray';
 import { useImageElement } from './useImageElement';
 import { getCellBounds, getDividerLimits, getDividerSegments, type DividerSegment } from '../utils/layoutGeometry';
+import { useTheme } from '../../context/ThemeContext';
 
 interface CanvasPoint {
   x: number;
@@ -69,6 +70,7 @@ interface CellViewProps {
   selected: boolean;
   cropping: boolean;
   swapMode: boolean;
+  isDarkTheme: boolean;
   onSelect: (selection: CellSelection) => void;
   onOpenCrop: (selection: CellSelection) => void;
   onBrowse: (selection: CellSelection) => void;
@@ -83,6 +85,7 @@ interface DividerLineProps {
   slideWidth: number;
   slideHeight: number;
   scale: number;
+  isDarkTheme: boolean;
   onResize: (
     layoutStart: number,
     axis: DividerAxis,
@@ -153,6 +156,7 @@ function DividerLine({
   slideWidth,
   slideHeight,
   scale,
+  isDarkTheme,
   onResize,
   onReset,
 }: DividerLineProps) {
@@ -206,8 +210,8 @@ function DividerLine({
       x={x}
       y={y}
       points={points}
-      stroke="rgba(245,150,151,0.82)"
-      strokeWidth={2 / scale}
+      stroke={isDarkTheme ? 'rgba(245, 243, 238, 0.42)' : 'rgba(24, 23, 21, 0.34)'}
+      strokeWidth={1.5 / scale}
       hitStrokeWidth={20 / scale}
       draggable
       dragBoundFunc={(position) => vertical
@@ -247,6 +251,7 @@ function CellView({
   selected,
   cropping,
   swapMode,
+  isDarkTheme,
   onSelect,
   onOpenCrop,
   onBrowse,
@@ -490,8 +495,17 @@ function CellView({
           width={bounds.width}
           height={bounds.height}
           cornerRadius={polaroid ? 0 : bounds.radius}
-          stroke={swapMode ? '#5bbbd1' : cropping ? '#f59697' : '#ed1a37'}
-          strokeWidth={5}
+          stroke={
+            swapMode
+              ? '#5bbbd1'
+              : cropping
+                ? (isDarkTheme ? '#E6B450' : '#B45309')
+                : (isDarkTheme ? 'rgba(245, 243, 238, 0.82)' : 'rgba(24, 23, 21, 0.78)')
+          }
+          strokeWidth={2 / scale}
+          shadowColor={isDarkTheme ? 'rgba(0, 0, 0, 0.5)' : 'rgba(250, 248, 245, 0.75)'}
+          shadowBlur={4}
+          shadowOpacity={0.9}
           dash={swapMode ? [14, 10] : undefined}
           listening={false}
         />
@@ -529,6 +543,8 @@ export function SlideStrip({
   onDropPhoto,
 }: SlideStripProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const { theme } = useTheme();
+  const isDarkTheme = theme === 'dark';
   const [containerWidth, setContainerWidth] = useState(0);
   const [containerHeight, setContainerHeight] = useState(0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -753,6 +769,7 @@ export function SlideStrip({
       slideWidth={slideWidth}
       slideHeight={slideHeight}
       scale={scale}
+      isDarkTheme={isDarkTheme}
       onResize={resizeDivider}
       onReset={resetDivider}
     />
@@ -892,6 +909,7 @@ export function SlideStrip({
                         selected={selectedCell?.slideIndex === layoutStart && selectedCell.cellId === cell.id}
                         cropping={isCropping}
                         swapMode={swapMode}
+                        isDarkTheme={isDarkTheme}
                         onSelect={(nextSelection) => {
                           if (
                             swapMode &&
@@ -993,9 +1011,9 @@ export function SlideStrip({
                   <Line
                     key={`divider-${index}`}
                     points={[(index + 1) * slideWidth, 0, (index + 1) * slideWidth, slideHeight]}
-                    stroke="rgba(255,255,255,0.58)"
-                    strokeWidth={2}
-                    dash={[14, 12]}
+                    stroke={isDarkTheme ? 'rgba(245, 243, 238, 0.28)' : 'rgba(24, 23, 21, 0.22)'}
+                    strokeWidth={1.5 / scale}
+                    dash={[12 / scale, 10 / scale]}
                     listening={false}
                   />
                 ))}
@@ -1011,12 +1029,15 @@ export function SlideStrip({
                   />
                 ))}
                 <Rect
-                  x={activeSlide * slideWidth + 3}
-                  y={3}
-                  width={slideWidth - 6}
-                  height={slideHeight - 6}
-                  stroke="#ed1a37"
-                  strokeWidth={5}
+                  x={activeSlide * slideWidth + 1 / scale}
+                  y={1 / scale}
+                  width={slideWidth - 2 / scale}
+                  height={slideHeight - 2 / scale}
+                  stroke={isDarkTheme ? 'rgba(245, 243, 238, 0.52)' : 'rgba(24, 23, 21, 0.45)'}
+                  strokeWidth={1.75 / scale}
+                  shadowColor={isDarkTheme ? 'rgba(0, 0, 0, 0.55)' : 'rgba(250, 248, 245, 0.7)'}
+                  shadowBlur={5}
+                  shadowOpacity={0.85}
                   listening={false}
                 />
               </Group>
