@@ -71,6 +71,7 @@ interface CellViewProps {
   cropping: boolean;
   swapMode: boolean;
   isDarkTheme: boolean;
+  slideBackground?: string;
   onSelect: (selection: CellSelection) => void;
   onOpenCrop: (selection: CellSelection) => void;
   onBrowse: (selection: CellSelection) => void;
@@ -103,6 +104,20 @@ interface DividerLineProps {
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function isLightHexColor(color: string | undefined, fallbackLight: boolean): boolean {
+  if (!color) return fallbackLight;
+  const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(color.trim());
+  if (!match) return fallbackLight;
+  const hex = match[1].length === 3
+    ? match[1].split('').map((ch) => ch + ch).join('')
+    : match[1];
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance >= 0.55;
 }
 
 function SlideBackground({
@@ -252,6 +267,7 @@ function CellView({
   cropping,
   swapMode,
   isDarkTheme,
+  slideBackground,
   onSelect,
   onOpenCrop,
   onBrowse,
@@ -327,6 +343,12 @@ function CellView({
     context.closePath();
   };
 
+  const useLightPlaceholder = isLightHexColor(slideBackground, !isDarkTheme);
+  const emptyCellFill = polaroid ? '#ffffff' : useLightPlaceholder ? '#f3efe9' : '#212226';
+  const emptyCellStroke = useLightPlaceholder ? '#c9c1b6' : '#5a5b61';
+  const emptyCellPlusFill = useLightPlaceholder ? '#7d766d' : '#87888e';
+  const photoBackingFill = useLightPlaceholder ? '#ece7df' : '#202124';
+
   return (
     <Group
       x={layoutStart * slideWidth + bounds.x}
@@ -382,8 +404,8 @@ function CellView({
         <Rect
           width={contentWidth}
           height={contentHeight}
-          fill={photo ? (isFit ? undefined : '#202124') : polaroid ? '#ffffff' : '#212226'}
-          stroke={photo ? undefined : '#5a5b61'}
+          fill={photo ? (isFit ? undefined : photoBackingFill) : emptyCellFill}
+          stroke={photo ? undefined : emptyCellStroke}
           strokeWidth={photo ? 0 : 2}
           dash={photo ? undefined : [8, 7]}
         />
@@ -473,7 +495,7 @@ function CellView({
             text="+"
             fontSize={Math.min(52, contentWidth / 4, contentHeight / 4)}
             fontFamily="IBM Plex Sans"
-            fill="#87888e"
+            fill={emptyCellPlusFill}
             align="center"
             verticalAlign="middle"
             listening={false}
@@ -910,6 +932,7 @@ export function SlideStrip({
                         cropping={isCropping}
                         swapMode={swapMode}
                         isDarkTheme={isDarkTheme}
+                        slideBackground={layout.backgroundColor ?? backgrounds[layoutStart]}
                         onSelect={(nextSelection) => {
                           if (
                             swapMode &&

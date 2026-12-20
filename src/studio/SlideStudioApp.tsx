@@ -191,6 +191,9 @@ function waitForPaint(): Promise<void> {
 
 function SlideStudioApp() {
   const { theme, toggleTheme } = useTheme();
+  useEffect(() => {
+    useEditorStore.getState().syncDefaultBackgroundToTheme(theme);
+  }, [theme]);
   const stageRef = useRef<Konva.Stage>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);

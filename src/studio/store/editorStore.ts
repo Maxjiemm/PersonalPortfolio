@@ -25,7 +25,39 @@ export const SLIDE_BACKGROUND_SWATCHES = [
   { name: 'Light blue', value: '#5bbbd1' },
 ] as const;
 
-export const DEFAULT_BACKGROUND = '#1a1a1a';
+export const DEFAULT_DARK_BACKGROUND = '#1a1a1a';
+export const DEFAULT_LIGHT_BACKGROUND = '#ffffff';
+export const DEFAULT_BACKGROUND = DEFAULT_LIGHT_BACKGROUND;
+
+export function getDefaultBackgroundForTheme(theme?: 'light' | 'dark'): string {
+  if (theme === 'dark') return DEFAULT_DARK_BACKGROUND;
+  if (theme === 'light') return DEFAULT_LIGHT_BACKGROUND;
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem('mwac_theme') === 'dark'
+      ? DEFAULT_DARK_BACKGROUND
+      : DEFAULT_LIGHT_BACKGROUND;
+  } catch {
+    return DEFAULT_LIGHT_BACKGROUND;
+  }
+}
+
+function isDefaultBackgroundHex(color: string | undefined): boolean {
+  const normalized = color?.toLowerCase();
+  return normalized === DEFAULT_DARK_BACKGROUND || normalized === DEFAULT_LIGHT_BACKGROUND;
+}
+
+function isUntouchedDefaultCanvas(
+  doc: Pick<
+    EditorDocument,
+    'backgrounds' | 'backgroundImages' | 'backgroundGradients' | 'layouts' | 'freeImages' | 'texts' | 'gradients'
+  > & { backgroundCustomized?: boolean },
+): boolean {
+  if (doc.backgroundCustomized) return false;
+  if (doc.freeImages.length > 0 || doc.texts.length > 0 || doc.gradients.length > 0) return false;
+  if (doc.backgroundImages.some(Boolean) || doc.backgroundGradients.some(Boolean)) return false;
+  if (Object.values(doc.layouts).some((layout) => layout.cells.some((cell) => Boolean(cell.imageId)))) return false;
+  return doc.backgrounds.every((bg) => isDefaultBackgroundHex(bg));
+}
 export const MAX_SLIDES = 20;
 
 export const CANVAS_FORMATS = {
@@ -194,6 +226,7 @@ export interface EditorDocument {
   slideNumberSettings: SlideNumberSettings;
   slideNumberOverrides: Record<number, SlideNumberOverride>;
   activeSlide: number;
+  backgroundCustomized?: boolean;
 }
 
 interface HistoryAvailability {
@@ -232,6 +265,7 @@ interface EditorState {
   slideNumberSettings: SlideNumberSettings;
   slideNumberOverrides: Record<number, SlideNumberOverride>;
   activeSlide: number;
+  backgroundCustomized: boolean;
   applyToAll: boolean;
   freeImageMode: boolean;
   selectedCell: CellSelection | null;
@@ -256,6 +290,7 @@ interface EditorState {
   setApplyToAll: (applyToAll: boolean) => void;
   setFreeImageMode: (enabled: boolean) => void;
   setBackground: (color: string) => void;
+  syncDefaultBackgroundToTheme: (theme: 'light' | 'dark') => void;
   setBackgroundImage: (imageId: string | null) => void;
   setBackgroundGradient: (gradient: BackgroundGradient | null) => void;
   deleteSlide: (slideIndex: number) => void;
@@ -316,6 +351,7 @@ function documentFromState(state: EditorState): EditorDocument {
     slideNumberSettings: state.slideNumberSettings,
     slideNumberOverrides: state.slideNumberOverrides,
     activeSlide: state.activeSlide,
+    backgroundCustomized: state.backgroundCustomized,
   });
 }
 
@@ -325,9 +361,10 @@ function sameHistoryContent(left: EditorDocument, right: EditorDocument): boolea
 }
 
 export function createBlankEditorDocument(): EditorDocument {
+  const defaultBackground = getDefaultBackgroundForTheme();
   return {
     format: 'portrait',
-    backgrounds: [DEFAULT_BACKGROUND, DEFAULT_BACKGROUND, DEFAULT_BACKGROUND],
+    backgrounds: [defaultBackground, defaultBackground, defaultBackground],
     backgroundImages: [null, null, null],
     backgroundGradients: [null, null, null],
     layouts: {},
@@ -338,6 +375,7 @@ export function createBlankEditorDocument(): EditorDocument {
     slideNumberSettings: { ...DEFAULT_SLIDE_NUMBER_SETTINGS },
     slideNumberOverrides: {},
     activeSlide: 0,
+    backgroundCustomized: false,
   };
 }
 
@@ -405,9 +443,11 @@ export const useEditorStore = create<EditorState>()(
         syncHistory();
       };
 
+      const initialBackground = getDefaultBackgroundForTheme();
+
       return {
       format: 'portrait',
-      backgrounds: [DEFAULT_BACKGROUND, DEFAULT_BACKGROUND, DEFAULT_BACKGROUND],
+      backgrounds: [initialBackground, initialBackground, initialBackground],
       backgroundImages: [null, null, null],
       backgroundGradients: [null, null, null],
       layouts: {},
@@ -418,6 +458,7 @@ export const useEditorStore = create<EditorState>()(
       slideNumberSettings: DEFAULT_SLIDE_NUMBER_SETTINGS,
       slideNumberOverrides: {},
       activeSlide: 0,
+      backgroundCustomized: false,
       applyToAll: false,
       freeImageMode: false,
       selectedCell: null,
@@ -458,10 +499,18 @@ export const useEditorStore = create<EditorState>()(
         future.length = 0;
         historyBatchDepth = 0;
         historyBatchStart = null;
+        const cloned = cloneEditorDocument(document);
+        const untouched = isUntouchedDefaultCanvas(cloned);
+        const themeDefault = getDefaultBackgroundForTheme();
+        const backgrounds = untouched
+          ? cloned.backgrounds.map(() => themeDefault)
+          : cloned.backgrounds;
         baseSet({
-          ...cloneEditorDocument(document),
-          canvasGuides: document.canvasGuides ?? [],
-          activeSlide: Math.max(0, Math.min(document.backgrounds.length - 1, document.activeSlide)),
+          ...cloned,
+          backgrounds,
+          backgroundCustomized: cloned.backgroundCustomized ?? !untouched,
+          canvasGuides: cloned.canvasGuides ?? [],
+          activeSlide: Math.max(0, Math.min(backgrounds.length - 1, cloned.activeSlide)),
           selectedCell: null,
           selectedFreeImageId: null,
           selectedTextId: null,
@@ -479,8 +528,9 @@ export const useEditorStore = create<EditorState>()(
           const backgrounds = state.backgrounds.slice(0, safeCount);
           const backgroundImages = state.backgroundImages.slice(0, safeCount);
           const backgroundGradients = state.backgroundGradients.slice(0, safeCount);
+          const defaultSlideBackground = getDefaultBackgroundForTheme();
           while (backgrounds.length < safeCount) {
-            backgrounds.push(DEFAULT_BACKGROUND);
+            backgrounds.push(defaultSlideBackground);
           }
           while (backgroundImages.length < safeCount) backgroundImages.push(null);
           while (backgroundGradients.length < safeCount) backgroundGradients.push(null);
@@ -911,12 +961,24 @@ export const useEditorStore = create<EditorState>()(
       setFreeImageMode: (freeImageMode) => set({ freeImageMode }),
       setBackground: (color) =>
         set((state) => ({
+          backgroundCustomized: true,
           backgrounds: state.applyToAll
             ? state.backgrounds.map(() => color)
             : state.backgrounds.map((background, index) =>
                 index === state.activeSlide ? color : background,
               ),
         })),
+      syncDefaultBackgroundToTheme: (theme) => {
+        const state = get();
+        if (state.backgroundCustomized) return;
+        const nextDefault = getDefaultBackgroundForTheme(theme);
+        if (state.backgrounds.every((bg) => isDefaultBackgroundHex(bg)) &&
+            state.backgrounds.some((bg) => bg.toLowerCase() !== nextDefault)) {
+          baseSet({
+            backgrounds: state.backgrounds.map(() => nextDefault),
+          });
+        }
+      },
       setBackgroundImage: (imageId) =>
         set((state) => ({
           backgroundImages: state.backgroundImages.map((image, index) =>
@@ -1390,7 +1452,7 @@ export const useEditorStore = create<EditorState>()(
     },
     {
       name: 'slide-studio-project-v1',
-      version: 5,
+      version: 6,
       migrate: (persistedState, version) => {
         const persisted = persistedState as Partial<EditorState> & {
           slideNumberSettings?: Partial<SlideNumberSettings> & {
@@ -1408,8 +1470,25 @@ export const useEditorStore = create<EditorState>()(
           ...persistedNumberSettings
         } = previousNumberSettings;
 
+        const persistedDocForCheck = {
+          backgrounds: persisted.backgrounds ?? [],
+          backgroundImages: persisted.backgroundImages ?? [],
+          backgroundGradients: persisted.backgroundGradients ?? [],
+          layouts: persisted.layouts ?? {},
+          freeImages: persisted.freeImages ?? [],
+          texts: persisted.texts ?? [],
+          gradients: persisted.gradients ?? [],
+          backgroundCustomized: persisted.backgroundCustomized,
+        };
+        const untouchedLegacy = version < 6 && persistedDocForCheck.backgrounds.length > 0 && isUntouchedDefaultCanvas(persistedDocForCheck);
+        const migratedBackgrounds = untouchedLegacy
+          ? persistedDocForCheck.backgrounds.map(() => getDefaultBackgroundForTheme())
+          : persisted.backgrounds;
+
         return {
           ...persisted,
+          ...(migratedBackgrounds ? { backgrounds: migratedBackgrounds } : {}),
+          backgroundCustomized: persisted.backgroundCustomized ?? !untouchedLegacy,
           canvasGuides: persisted.canvasGuides ?? [],
           slideNumberSettings: {
             ...DEFAULT_SLIDE_NUMBER_SETTINGS,
