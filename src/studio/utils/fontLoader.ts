@@ -32,6 +32,7 @@ const PERSONAL_GOOGLE_FONTS_HREF =
     'family=Bricolage+Grotesque:wght@400;500;600;700',
     'family=Caveat:wght@400;500;600;700',
     'family=Fredoka:wght@400;500;600;700',
+    'family=Silkscreen:wght@400;700',
   ].join('&') +
   '&display=swap';
 

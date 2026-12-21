@@ -12,7 +12,9 @@ export type CreativeFrameKind =
   | 'retro-window'
   | 'boarding-pass'
   | 'postage-stamp'
-  | 'vinyl-sleeve';
+  | 'vinyl-sleeve'
+  | 'minecraft-armor'
+  | 'minecraft-hotbar';
 
 export interface FrameTextFieldDef {
   key: string;
@@ -36,6 +38,8 @@ export interface CreativeFrameDefinition {
   minHeight: number;
   /** True for Single Polaroid: allows dragging corners/edges freely to adjust both size and dimensions. */
   freeAspectResize?: boolean;
+  /** True for Minecraft HUD frames: enables 3D Yaw/Pitch perspective controls & canvas handle. */
+  supportsPerspective?: boolean;
   slots: FrameSlotDef[];
   textFields: FrameTextFieldDef[];
 }
@@ -252,6 +256,40 @@ export const CREATIVE_FRAMES: CreativeFrameDefinition[] = [
     slots: [{ id: 'slot-1', label: 'Album sleeve' }],
     textFields: [
       { key: 'label', label: 'Record label text', defaultValue: 'SIDE A · 33 RPM' },
+    ],
+  },
+  {
+    kind: 'minecraft-armor',
+    name: 'Minecraft Armor',
+    category: 'creative',
+    defaultWidth: 168,
+    defaultHeight: 540,
+    minWidth: 84,
+    minHeight: 270,
+    supportsPerspective: true,
+    slots: [
+      { id: 'slot-1', label: 'Helmet' },
+      { id: 'slot-2', label: 'Chestplate' },
+      { id: 'slot-3', label: 'Leggings' },
+      { id: 'slot-4', label: 'Boots' },
+    ],
+    textFields: [],
+  },
+  {
+    kind: 'minecraft-hotbar',
+    name: 'Minecraft Hotbar',
+    category: 'creative',
+    defaultWidth: 840,
+    defaultHeight: 196,
+    minWidth: 360,
+    minHeight: 84,
+    supportsPerspective: true,
+    slots: Array.from({ length: 9 }, (_, i) => ({
+      id: `slot-${i + 1}`,
+      label: `Slot ${i + 1}`,
+    })),
+    textFields: [
+      { key: 'xpLevel', label: 'XP Level (blank to hide)', defaultValue: '13', placeholder: '13' },
     ],
   },
 ];

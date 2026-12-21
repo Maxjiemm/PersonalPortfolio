@@ -25,6 +25,8 @@ interface FramesPanelProps {
   onClearSlotPhoto: (frameId: string, slotId: string) => void;
   onAutoFillSlots: (frameId: string) => void;
   onUpdateText: (frameId: string, key: string, value: string) => void;
+  onUpdateMeta: (frameId: string, key: string, value: number) => void;
+  onUpdateFrame: (frameId: string, changes: Partial<Omit<CreativeFrame, 'id' | 'kind'>>) => void;
   onDuplicate: (frameId: string) => void;
   onDelete: (frameId: string) => void;
   onLayerOrder: (frameId: string, order: 'front' | 'back') => void;
@@ -203,6 +205,45 @@ export function FrameMiniPreview({ kind }: { kind: CreativeFrameKind }) {
           <rect x="6" y="14" width="36" height="36" rx="2" fill="#bdbdc0" stroke="currentColor" strokeOpacity="0.2" />
         </svg>
       );
+    case 'minecraft-armor':
+      return (
+        <svg viewBox="0 0 64 64" className="frame-mini-svg" aria-hidden="true">
+          <rect x="22" y="4" width="20" height="56" fill="#c6c6c6" stroke="#111111" strokeWidth="1.5" />
+          {[0, 1, 2, 3].map((i) => (
+            <g key={i}>
+              <rect x="25.5" y={7.5 + i * 12.6} width="13" height="11" fill="#8b8b8b" stroke="#373737" strokeWidth="0.9" />
+              <line x1="25.5" y1={18.5 + i * 12.6} x2="38.5" y2={18.5 + i * 12.6} stroke="#ffffff" strokeWidth="0.9" />
+              <line x1="38.5" y1={7.5 + i * 12.6} x2="38.5" y2={18.5 + i * 12.6} stroke="#ffffff" strokeWidth="0.9" />
+            </g>
+          ))}
+        </svg>
+      );
+    case 'minecraft-hotbar':
+      return (
+        <svg viewBox="0 0 64 64" className="frame-mini-svg" aria-hidden="true">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <rect key={`h-${i}`} x={5 + i * 4.6} y="19" width="3.6" height="3.6" rx="0.5" fill="#ff1313" />
+          ))}
+          {[0, 1, 2, 3, 4].map((i) => (
+            <rect key={`f-${i}`} x={36 + i * 4.6} y="19" width="3.6" height="3.6" rx="0.5" fill="#c97a3d" />
+          ))}
+          <rect x="5" y="25" width="54" height="3" fill="#1e241b" stroke="#111111" strokeWidth="0.6" />
+          <rect x="5.5" y="25.5" width="22" height="2" fill="#80ff20" />
+          <rect x="4" y="31" width="56" height="11" fill="#c6c6c6" stroke="#1f1f1f" strokeWidth="1" />
+          {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
+            <rect
+              key={`s-${i}`}
+              x={5.6 + i * 5.95}
+              y="32.6"
+              width="5"
+              height="7.8"
+              fill="#8b8b8b"
+              stroke={i === 0 ? '#ffffff' : '#373737'}
+              strokeWidth={i === 0 ? '1' : '0.6'}
+            />
+          ))}
+        </svg>
+      );
   }
 }
 
@@ -216,6 +257,8 @@ export function FramesPanel({
   onClearSlotPhoto,
   onAutoFillSlots,
   onUpdateText,
+  onUpdateMeta,
+  onUpdateFrame,
   onDuplicate,
   onDelete,
   onLayerOrder,
@@ -238,6 +281,101 @@ export function FramesPanel({
             <p className="frame-hint">
               Drag any corner or edge on the canvas to freely adjust size and aspect ratio.
             </p>
+          )}
+
+          {selected.kind === 'minecraft-hotbar' && (() => {
+            const hearts = Math.max(0, Math.min(20, Math.round(selected.meta?.hearts ?? 20)));
+            const hunger = Math.max(0, Math.min(20, Math.round(selected.meta?.hunger ?? 20)));
+            const xpProgress = Math.max(0, Math.min(100, Math.round(selected.meta?.xpProgress ?? 35)));
+            const selectedSlot = Math.max(0, Math.min(9, Math.round(selected.meta?.selectedSlot ?? 1)));
+            return (
+              <div className="frame-text-fields">
+                <label className="range-control">
+                  <span>Hearts <b>{(hearts / 2).toFixed(hearts % 2 ? 1 : 0)} / 10</b></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="20"
+                    step="1"
+                    value={hearts}
+                    onChange={(event) => onUpdateMeta(selected.id, 'hearts', Number(event.target.value))}
+                  />
+                </label>
+                <label className="range-control">
+                  <span>Hunger <b>{(hunger / 2).toFixed(hunger % 2 ? 1 : 0)} / 10</b></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="20"
+                    step="1"
+                    value={hunger}
+                    onChange={(event) => onUpdateMeta(selected.id, 'hunger', Number(event.target.value))}
+                  />
+                </label>
+                <label className="range-control">
+                  <span>XP Bar <b>{xpProgress}%</b></span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value={xpProgress}
+                    onChange={(event) => onUpdateMeta(selected.id, 'xpProgress', Number(event.target.value))}
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">Selected Slot</span>
+                  <select
+                    className="select-control"
+                    value={selectedSlot}
+                    onChange={(event) => onUpdateMeta(selected.id, 'selectedSlot', Number(event.target.value))}
+                  >
+                    <option value={0}>None</option>
+                    {Array.from({ length: 9 }, (_, i) => (
+                      <option key={i + 1} value={i + 1}>Slot {i + 1}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            );
+          })()}
+
+          {selectedDef.supportsPerspective && (
+            <div className="frame-text-fields">
+              <div className="group-head">
+                <span className="field-label">3D Perspective</span>
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-xs"
+                  onClick={() => onUpdateFrame(selected.id, { perspectiveYaw: 0, perspectivePitch: 0, rotation: 0 })}
+                >
+                  Reset
+                </button>
+              </div>
+              <label className="range-control">
+                <span>Turn (Yaw) <b>{Math.round(selected.perspectiveYaw ?? 0)}°</b></span>
+                <input
+                  type="range"
+                  min="-60"
+                  max="60"
+                  value={selected.perspectiveYaw ?? 0}
+                  onChange={(event) => onUpdateFrame(selected.id, { perspectiveYaw: Number(event.target.value) })}
+                />
+              </label>
+              <label className="range-control">
+                <span>Tilt (Pitch) <b>{Math.round(selected.perspectivePitch ?? 0)}°</b></span>
+                <input
+                  type="range"
+                  min="-45"
+                  max="45"
+                  value={selected.perspectivePitch ?? 0}
+                  onChange={(event) => onUpdateFrame(selected.id, { perspectivePitch: Number(event.target.value) })}
+                />
+              </label>
+              <p className="frame-hint">
+                Drag the green 3D handle on the canvas to tilt and turn the frame.
+              </p>
+            </div>
           )}
 
           {selectedDef.textFields.length > 0 && (

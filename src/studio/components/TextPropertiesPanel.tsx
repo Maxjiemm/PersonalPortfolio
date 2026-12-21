@@ -25,6 +25,7 @@ interface TextPropertiesPanelProps {
   selected: TextElement | null;
   pendingPreset: TextPreset | null;
   editing: boolean;
+  isPersonalMode?: boolean;
   onChoosePreset: (preset: TextPreset) => void;
   onUpdate: (changes: Partial<Omit<TextElement, 'id'>>) => void;
   onDuplicate: () => void;
@@ -47,6 +48,7 @@ export function TextPropertiesPanel({
   selected,
   pendingPreset,
   editing,
+  isPersonalMode = false,
   onChoosePreset,
   onUpdate,
   onDuplicate,
@@ -78,11 +80,59 @@ export function TextPropertiesPanel({
         >
           Add Body
         </button>
+        {isPersonalMode && (
+          <button
+            type="button"
+            className={`button button-secondary${pendingPreset === 'minecraft-tag' ? ' is-active' : ''}`}
+            aria-pressed={pendingPreset === 'minecraft-tag'}
+            onClick={() => onChoosePreset('minecraft-tag')}
+            title="Place an authentic Minecraft username nametag with 3D perspective"
+          >
+            Add Minecraft Tag
+          </button>
+        )}
         {pendingPreset && <span className="text-placement-hint">Click the canvas to place text</span>}
       </div>
 
       {propertiesEnabled && selected && (
         <div className="text-properties">
+          {selected.tagStyle === 'minecraft' && (
+            <div className="text-property-row" style={{ flexDirection: 'column', gap: '8px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="control-label">Minecraft Tag · 3D Perspective</span>
+                <button
+                  type="button"
+                  className="btn btn-quiet btn-xs"
+                  onClick={() => onUpdate({ perspectiveYaw: 0, perspectivePitch: 0, rotation: 0 })}
+                >
+                  Reset
+                </button>
+              </div>
+              <label className="text-property">
+                <span className="control-label">Turn (Yaw) <b>{Math.round(selected.perspectiveYaw ?? 0)}°</b></span>
+                <input
+                  type="range"
+                  min="-60"
+                  max="60"
+                  value={selected.perspectiveYaw ?? 0}
+                  onChange={(event) => onUpdate({ perspectiveYaw: Number(event.target.value) })}
+                />
+              </label>
+              <label className="text-property">
+                <span className="control-label">Tilt (Pitch) <b>{Math.round(selected.perspectivePitch ?? 0)}°</b></span>
+                <input
+                  type="range"
+                  min="-45"
+                  max="45"
+                  value={selected.perspectivePitch ?? 0}
+                  onChange={(event) => onUpdate({ perspectivePitch: Number(event.target.value) })}
+                />
+              </label>
+              <span className="frame-hint">
+                Drag the green 3D handle on the canvas to angle the nametag toward the viewer.
+              </span>
+            </div>
+          )}
           <div className="text-property-row text-property-primary">
             <label className="text-property">
               <span className="control-label">Font</span>

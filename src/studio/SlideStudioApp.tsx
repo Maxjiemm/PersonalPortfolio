@@ -394,6 +394,7 @@ function SlideStudioApp() {
     updateCreativeFrame,
     setCreativeFrameSlot,
     setCreativeFrameText,
+    setCreativeFrameMeta,
     duplicateCreativeFrame,
     deleteCreativeFrame,
     setCreativeFrameLayerOrder,
@@ -2180,6 +2181,8 @@ function SlideStudioApp() {
                   onClearSlotPhoto={(frameId, slotId) => setCreativeFrameSlot(frameId, slotId, null)}
                   onAutoFillSlots={handleAutoFillFrameSlots}
                   onUpdateText={setCreativeFrameText}
+                  onUpdateMeta={setCreativeFrameMeta}
+                  onUpdateFrame={updateCreativeFrame}
                   onDuplicate={duplicateCreativeFrame}
                   onDelete={deleteCreativeFrame}
                   onLayerOrder={setCreativeFrameLayerOrder}
@@ -2191,6 +2194,7 @@ function SlideStudioApp() {
                   selected={selectedText}
                   pendingPreset={pendingTextPreset}
                   editing={Boolean(textEditSession)}
+                  isPersonalMode={isPersonalMode}
                   onChoosePreset={handleChooseTextPreset}
                   onUpdate={(changes) => {
                     if (selectedText) updateText(selectedText.id, changes);

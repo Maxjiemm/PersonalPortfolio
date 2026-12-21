@@ -120,6 +120,27 @@ export function getFrameSlotRects(frame: CreativeFrame): FrameSlotRect[] {
     case 'vinyl-sleeve':
       raw = [{ slotId: 'slot-1', x: 0, y: 0, w: 440, h: 440, radius: 8 }];
       break;
+    case 'minecraft-armor':
+      raw = [0, 1, 2, 3].map((i) => ({
+        slotId: `slot-${i + 1}`,
+        x: 27,
+        y: 22 + i * 126,
+        w: 114,
+        h: 114,
+      }));
+      break;
+    case 'minecraft-hotbar': {
+      const slotOuter = 90.6;
+      const innerPad = 7;
+      raw = Array.from({ length: 9 }, (_, i) => ({
+        slotId: `slot-${i + 1}`,
+        x: 12 + i * slotOuter + innerPad,
+        y: 111,
+        w: 76.6,
+        h: 76.6,
+      }));
+      break;
+    }
   }
 
   return raw.map((slot) => ({
@@ -167,6 +188,9 @@ interface PhotoSlotProps {
   height: number;
   radius?: number;
   circle?: boolean;
+  fit?: 'cover' | 'contain';
+  padding?: number;
+  hideEmptyBadge?: boolean;
   photo?: PhotoAsset;
   onActivate: () => void;
   onDoubleActivate?: () => void;
@@ -180,6 +204,9 @@ function PhotoSlot({
   height,
   radius = 0,
   circle = false,
+  fit = 'cover',
+  padding = 0,
+  hideEmptyBadge = false,
   photo,
   onActivate,
   onDoubleActivate,
@@ -205,16 +232,20 @@ function PhotoSlot({
     ctx.closePath();
   };
 
-  let imgX = 0;
-  let imgY = 0;
-  let imgW = width;
-  let imgH = height;
+  let imgX = padding;
+  let imgY = padding;
+  let imgW = Math.max(1, width - padding * 2);
+  let imgH = Math.max(1, height - padding * 2);
   if (image && image.naturalWidth > 0 && image.naturalHeight > 0) {
-    const coverScale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
-    imgW = image.naturalWidth * coverScale;
-    imgH = image.naturalHeight * coverScale;
-    imgX = (width - imgW) / 2;
-    imgY = (height - imgH) / 2;
+    const availW = Math.max(1, width - padding * 2);
+    const availH = Math.max(1, height - padding * 2);
+    const imgScale = fit === 'contain'
+      ? Math.min(availW / image.naturalWidth, availH / image.naturalHeight)
+      : Math.max(availW / image.naturalWidth, availH / image.naturalHeight);
+    imgW = image.naturalWidth * imgScale;
+    imgH = image.naturalHeight * imgScale;
+    imgX = padding + (availW - imgW) / 2;
+    imgY = padding + (availH - imgH) / 2;
   }
 
   const badgeRadius = Math.max(11, Math.min(26, Math.min(width, height) * 0.14));
@@ -256,7 +287,7 @@ function PhotoSlot({
           perfectDrawEnabled={false}
         />
       )}
-      {!photo && (
+      {!photo && !hideEmptyBadge && (
         <Group name="frame-empty-badge" listening={false}>
           <Circle
             x={width / 2}
@@ -279,6 +310,225 @@ function PhotoSlot({
           />
         </Group>
       )}
+    </Group>
+  );
+}
+
+/** Classic recessed Minecraft inventory slot (#8b8b8b gray with #373737 top/left shadow and #ffffff bottom/right highlight). */
+function MinecraftSlotBevel({
+  x,
+  y,
+  size,
+  bevel = 4,
+}: {
+  x: number;
+  y: number;
+  size: number;
+  bevel?: number;
+}) {
+  return (
+    <Group x={x} y={y} listening={false}>
+      <Rect width={size} height={size} fill="#8b8b8b" />
+      {/* Top shadow */}
+      <Rect x={0} y={0} width={size - bevel} height={bevel} fill="#373737" />
+      {/* Left shadow */}
+      <Rect x={0} y={0} width={bevel} height={size - bevel} fill="#373737" />
+      {/* Bottom highlight */}
+      <Rect x={bevel} y={size - bevel} width={size - bevel} height={bevel} fill="#ffffff" />
+      {/* Right highlight */}
+      <Rect x={size - bevel} y={bevel} width={bevel} height={size - bevel} fill="#ffffff" />
+    </Group>
+  );
+}
+
+const MC_ARMOR_BITMAPS: Record<'helmet' | 'chestplate' | 'leggings' | 'boots', string[]> = {
+  helmet: [
+    '....########....',
+    '..##........##..',
+    '.#............#.',
+    '.#............#.',
+    '.#..##....##..#.',
+    '.#............#.',
+    '..#..........#..',
+    '...##......##...',
+    '.....######.....',
+  ],
+  chestplate: [
+    '..###......###..',
+    '.#...######...#.',
+    '#..............#',
+    '#..#........#..#',
+    '.###........###.',
+    '..#..........#..',
+    '..#..........#..',
+    '..#..........#..',
+    '...#........#...',
+    '....########....',
+  ],
+  leggings: [
+    '..############..',
+    '..#..........#..',
+    '..#...####...#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..####....####..',
+  ],
+  boots: [
+    '..####....####..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '..#..#....#..#..',
+    '.#...#....#...#.',
+    '#....#....#....#',
+    '#....#....#....#',
+    '######....######',
+  ],
+};
+
+function MinecraftArmorOutline({
+  type,
+  x,
+  y,
+  size,
+}: {
+  type: 'helmet' | 'chestplate' | 'leggings' | 'boots';
+  x: number;
+  y: number;
+  size: number;
+}) {
+  const rows = MC_ARMOR_BITMAPS[type];
+  const cols = rows[0].length;
+  const cell = (size * 0.72) / cols;
+  const ox = x + (size - cols * cell) / 2;
+  const oy = y + (size - rows.length * cell) / 2;
+  const rects: Array<{ rx: number; ry: number; rw: number }> = [];
+  rows.forEach((row, r) => {
+    let start = -1;
+    for (let c = 0; c <= cols; c += 1) {
+      if (row[c] === '#' && start === -1) start = c;
+      else if (row[c] !== '#' && start !== -1) {
+        rects.push({ rx: ox + start * cell, ry: oy + r * cell, rw: (c - start) * cell + 0.35 });
+        start = -1;
+      }
+    }
+  });
+  return (
+    <Group listening={false} opacity={0.85}>
+      {rects.map((item, idx) => (
+        <Rect key={idx} x={item.rx} y={item.ry} width={item.rw} height={cell + 0.35} fill="#5b5b5b" />
+      ))}
+    </Group>
+  );
+}
+
+const MC_HEART_ROWS = [
+  '.##.##.',
+  '#FF#FF#',
+  '#FFFFF#',
+  '#FFFFF#',
+  '.#FFF#.',
+  '..#F#..',
+  '...#...',
+];
+
+function MinecraftHeart({
+  x,
+  y,
+  size,
+  state,
+}: {
+  x: number;
+  y: number;
+  size: number;
+  state: 'full' | 'half' | 'empty';
+}) {
+  const cols = 7;
+  const rows = 7;
+  const p = size / cols;
+  const elements: React.ReactNode[] = [];
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const ch = MC_HEART_ROWS[r][c];
+      if (ch === '.') continue;
+      let fill = '#111111';
+      if (ch === 'F') {
+        const isLeftHalf = c < 3 || (c === 3 && r >= 2);
+        const filled = state === 'full' || (state === 'half' && isLeftHalf);
+        if (!filled) {
+          fill = '#2c2c2c';
+        } else if (r === 1 && c === 1) {
+          fill = '#ffffff';
+        } else if (r >= 4) {
+          fill = '#c80000';
+        } else {
+          fill = '#ff1313';
+        }
+      }
+      elements.push(
+        <Rect key={`${r}-${c}`} x={c * p} y={r * p} width={p + 0.4} height={p + 0.4} fill={fill} />,
+      );
+    }
+  }
+  return (
+    <Group x={x} y={y} listening={false}>
+      {elements}
+    </Group>
+  );
+}
+
+const MC_DRUMSTICK_ROWS = [
+  '.....##..',
+  '....#MM#.',
+  '...#MMMH#',
+  '...#MMMM#',
+  '..#MMMM#.',
+  '.#.#MM#..',
+  '#B#.##...',
+  '.#B#.....',
+  '..#......',
+];
+
+function MinecraftDrumstick({
+  x,
+  y,
+  size,
+  state,
+}: {
+  x: number;
+  y: number;
+  size: number;
+  state: 'full' | 'half' | 'empty';
+}) {
+  const cols = 9;
+  const rows = 9;
+  const p = size / cols;
+  const elements: React.ReactNode[] = [];
+  for (let r = 0; r < rows; r += 1) {
+    for (let c = 0; c < cols; c += 1) {
+      const ch = MC_DRUMSTICK_ROWS[r][c];
+      if (ch === '.') continue;
+      let fill = '#111111';
+      if (ch === 'B') {
+        fill = state === 'empty' ? '#3a2b20' : '#e8dec8';
+      } else if (ch === 'H') {
+        fill = state === 'empty' ? '#3a2b20' : '#e29955';
+      } else if (ch === 'M') {
+        const isLowerHalf = r >= 3 && c <= 5;
+        const filled = state === 'full' || (state === 'half' && isLowerHalf);
+        fill = filled ? (r >= 4 ? '#9c5324' : '#c97a3d') : '#3a2b20';
+      }
+      elements.push(
+        <Rect key={`${r}-${c}`} x={c * p} y={r * p} width={p + 0.4} height={p + 0.4} fill={fill} />,
+      );
+    }
+  }
+  return (
+    <Group x={x} y={y} listening={false}>
+      {elements}
     </Group>
   );
 }
@@ -331,6 +581,8 @@ interface FrameNodeProps {
   frame: CreativeFrame;
   photosById: Map<string, PhotoAsset>;
   interactive: boolean;
+  selected: boolean;
+  scale: number;
   onSelect: (id: string) => void;
   onSlotClick: (frameId: string, slotId: string) => void;
   onDrag: (id: string, node: Konva.Group) => void;
@@ -343,6 +595,8 @@ function CreativeFrameNode({
   frame,
   photosById,
   interactive,
+  selected,
+  scale,
   onSelect,
   onSlotClick,
   onDrag,
@@ -1194,12 +1448,228 @@ function CreativeFrameNode({
             />
           </Group>
         );
+
+      case 'minecraft-armor': {
+        const armorTypes: Array<'helmet' | 'chestplate' | 'leggings' | 'boots'> = [
+          'helmet',
+          'chestplate',
+          'leggings',
+          'boots',
+        ];
+        return (
+          <Group>
+            {/* Classic Minecraft inventory panel */}
+            <Rect width={168} height={540} fill="#000000" />
+            <Rect x={4} y={4} width={160} height={532} fill="#c6c6c6" />
+            {/* Top/left light bevel */}
+            <Rect x={4} y={4} width={154} height={6} fill="#ffffff" listening={false} />
+            <Rect x={4} y={4} width={6} height={526} fill="#ffffff" listening={false} />
+            {/* Bottom/right dark bevel */}
+            <Rect x={10} y={530} width={154} height={6} fill="#555555" listening={false} />
+            <Rect x={158} y={10} width={6} height={526} fill="#555555" listening={false} />
+
+            {armorTypes.map((armorType, i) => {
+              const slotId = `slot-${i + 1}`;
+              const sy = 22 + i * 126;
+              const photo = slotPhoto(slotId);
+              return (
+                <Group key={slotId}>
+                  <MinecraftSlotBevel x={23} y={sy - 4} size={122} bevel={4} />
+                  <PhotoSlot
+                    x={27}
+                    y={sy}
+                    width={114}
+                    height={114}
+                    fit="contain"
+                    padding={8}
+                    placeholderFill="#8b8b8b"
+                    hideEmptyBadge
+                    photo={photo}
+                    onActivate={() => onSlotClick(frame.id, slotId)}
+                  />
+                  {!photo && (
+                    <MinecraftArmorOutline type={armorType} x={27} y={sy} size={114} />
+                  )}
+                </Group>
+              );
+            })}
+          </Group>
+        );
+      }
+
+      case 'minecraft-hotbar': {
+        const hearts = Math.max(0, Math.min(20, Math.round(frame.meta?.hearts ?? 20)));
+        const hunger = Math.max(0, Math.min(20, Math.round(frame.meta?.hunger ?? 20)));
+        const xpProgress = Math.max(0, Math.min(100, frame.meta?.xpProgress ?? 35));
+        const selectedSlot = Math.max(0, Math.min(9, Math.round(frame.meta?.selectedSlot ?? 1)));
+        const xpLevel = txt('xpLevel', '13').trim();
+        const barX = 12;
+        const barY = 104;
+        const slotOuter = 90.6;
+        const barW = slotOuter * 9;
+
+        return (
+          <Group>
+            {/* Top HUD Row: Hearts (left) & Hunger (right) — NO armor bar */}
+            {Array.from({ length: 10 }, (_, i) => {
+              const diff = hearts - i * 2;
+              const heartState: 'full' | 'half' | 'empty' =
+                diff >= 2 ? 'full' : diff === 1 ? 'half' : 'empty';
+              return (
+                <MinecraftHeart
+                  key={`heart-${i}`}
+                  x={12 + i * 35}
+                  y={10}
+                  size={34}
+                  state={heartState}
+                />
+              );
+            })}
+
+            {Array.from({ length: 10 }, (_, i) => {
+              // Hunger fills right-to-left like Minecraft
+              const drumIndex = 9 - i;
+              const diff = hunger - drumIndex * 2;
+              const drumState: 'full' | 'half' | 'empty' =
+                diff >= 2 ? 'full' : diff === 1 ? 'half' : 'empty';
+              return (
+                <MinecraftDrumstick
+                  key={`hunger-${i}`}
+                  x={828 - (9 - i + 1) * 35 + 1}
+                  y={10}
+                  size={34}
+                  state={drumState}
+                />
+              );
+            })}
+
+            {/* XP Bar */}
+            <Rect x={barX} y={60} width={barW} height={18} fill="#000000" listening={false} />
+            <Rect x={barX + 2} y={62} width={barW - 4} height={14} fill="#1e241b" listening={false} />
+            {xpProgress > 0 && (
+              <Rect
+                x={barX + 2}
+                y={62}
+                width={Math.max(4, ((barW - 4) * xpProgress) / 100)}
+                height={14}
+                fill="#80ff20"
+                listening={false}
+              />
+            )}
+            {/* Subtle segment ticks */}
+            {Array.from({ length: 17 }, (_, i) => (
+              <Rect
+                key={`xp-tick-${i}`}
+                x={barX + 2 + ((barW - 4) / 18) * (i + 1)}
+                y={62}
+                width={2}
+                height={14}
+                fill="rgba(0,0,0,0.42)"
+                listening={false}
+              />
+            ))}
+
+            {/* XP Level */}
+            {xpLevel && (
+              <Text
+                x={0}
+                y={30}
+                width={840}
+                text={xpLevel}
+                fontFamily="Silkscreen"
+                fontSize={30}
+                fontStyle="400"
+                fill="#80ff20"
+                stroke="#000000"
+                strokeWidth={5}
+                fillAfterStrokeEnabled
+                align="center"
+                listening={false}
+              />
+            )}
+
+            {/* 9-Slot Hotbar Frame */}
+            <Rect x={barX - 4} y={barY - 4} width={barW + 8} height={96} fill="#1f1f1f" listening={false} />
+            <Rect x={barX} y={barY} width={barW} height={88} fill="#c6c6c6" listening={false} />
+
+            {Array.from({ length: 9 }, (_, i) => {
+              const slotId = `slot-${i + 1}`;
+              const sx = barX + i * slotOuter;
+              const innerX = sx + 7;
+              const innerY = barY + 7;
+              const innerSize = 76.6;
+              return (
+                <Group key={slotId}>
+                  <MinecraftSlotBevel x={innerX - 3} y={innerY - 3} size={innerSize + 6} bevel={3} />
+                  <PhotoSlot
+                    x={innerX}
+                    y={innerY}
+                    width={innerSize}
+                    height={innerSize}
+                    fit="contain"
+                    padding={6}
+                    placeholderFill="#8b8b8b"
+                    hideEmptyBadge
+                    photo={slotPhoto(slotId)}
+                    onActivate={() => onSlotClick(frame.id, slotId)}
+                  />
+                </Group>
+              );
+            })}
+
+            {/* Active selected slot highlight box */}
+            {selectedSlot >= 1 && selectedSlot <= 9 && (() => {
+              const activeX = barX + (selectedSlot - 1) * slotOuter;
+              return (
+                <Group x={activeX - 4} y={barY - 4} listening={false}>
+                  <Rect
+                    width={slotOuter + 8}
+                    height={96}
+                    stroke="#f4f4f4"
+                    strokeWidth={7}
+                  />
+                  <Rect
+                    x={3.5}
+                    y={3.5}
+                    width={slotOuter + 1}
+                    height={89}
+                    stroke="#7c7c7c"
+                    strokeWidth={2}
+                  />
+                  <Rect
+                    x={-3.5}
+                    y={-3.5}
+                    width={slotOuter + 15}
+                    height={103}
+                    stroke="#111111"
+                    strokeWidth={2}
+                  />
+                </Group>
+              );
+            })()}
+          </Group>
+        );
+      }
     }
   };
 
   const isFreeAspect = Boolean(def.freeAspectResize);
   const scaleX = isFreeAspect ? 1 : frame.width / def.defaultWidth;
   const scaleY = isFreeAspect ? 1 : frame.height / def.defaultHeight;
+  const supportsPerspective = Boolean(def.supportsPerspective);
+  const yawDeg = frame.perspectiveYaw ?? 0;
+  const pitchDeg = frame.perspectivePitch ?? 0;
+  const yawRad = (yawDeg * Math.PI) / 180;
+  const pitchRad = (pitchDeg * Math.PI) / 180;
+  const perspScaleX = supportsPerspective ? Math.max(0.35, Math.cos(yawRad)) : 1;
+  const perspScaleY = supportsPerspective ? Math.max(0.45, Math.cos(pitchRad)) : 1;
+  const perspSkewY = supportsPerspective ? Math.sin(yawRad) * 0.36 : 0;
+  const perspSkewX = supportsPerspective ? -Math.sin(pitchRad) * 0.32 : 0;
+
+  const handleBaseX = frame.width / 2;
+  const handleBaseY = -Math.max(54 / scale, 38);
+  const handleOffsetX = (yawDeg / 60) * (76 / scale);
+  const handleOffsetY = -(pitchDeg / 45) * (46 / scale);
 
   return (
     <Group
@@ -1244,9 +1714,56 @@ function CreativeFrameNode({
         });
       }}
     >
-      <Group scaleX={scaleX} scaleY={scaleY}>
-        {renderInner()}
+      <Group
+        x={frame.width / 2}
+        y={frame.height / 2}
+        offsetX={frame.width / 2}
+        offsetY={frame.height / 2}
+        scaleX={perspScaleX}
+        scaleY={perspScaleY}
+        skewX={perspSkewX}
+        skewY={perspSkewY}
+      >
+        <Group scaleX={scaleX} scaleY={scaleY}>
+          {renderInner()}
+        </Group>
       </Group>
+
+      {supportsPerspective && interactive && selected && (
+        <Group id="creative-frame-perspective-handle">
+          <Line
+            points={[frame.width / 2, 0, handleBaseX + handleOffsetX, handleBaseY + handleOffsetY]}
+            stroke="#4ade80"
+            strokeWidth={1.5 / scale}
+            dash={[4 / scale, 4 / scale]}
+            listening={false}
+          />
+          <Circle
+            x={handleBaseX + handleOffsetX}
+            y={handleBaseY + handleOffsetY}
+            radius={8 / scale}
+            fill="#4ade80"
+            stroke="#0f172a"
+            strokeWidth={1.5 / scale}
+            draggable
+            onClick={(event) => { event.cancelBubble = true; }}
+            onTap={(event) => { event.cancelBubble = true; }}
+            onDragStart={(event) => { event.cancelBubble = true; }}
+            onDragMove={(event) => {
+              event.cancelBubble = true;
+              const handle = event.target;
+              const dx = handle.x() - handleBaseX;
+              const dy = handle.y() - handleBaseY;
+              const nextYaw = Math.max(-60, Math.min(60, Math.round((dx / (76 / scale)) * 60)));
+              const nextPitch = Math.max(-45, Math.min(45, Math.round((-dy / (46 / scale)) * 45)));
+              onUpdate(frame.id, { perspectiveYaw: nextYaw, perspectivePitch: nextPitch });
+            }}
+            onDragEnd={(event) => {
+              event.cancelBubble = true;
+            }}
+          />
+        </Group>
+      )}
     </Group>
   );
 }
@@ -1374,6 +1891,8 @@ export function CreativeFrameLayer({
           frame={frame}
           photosById={photosById}
           interactive={interactive}
+          selected={selectedFrameId === frame.id}
+          scale={scale}
           onSelect={onSelect}
           onSlotClick={onSlotClick}
           onDrag={handleDrag}

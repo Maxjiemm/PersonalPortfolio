@@ -43,6 +43,8 @@ function renderSlide({
     stage.findOne('#grid-dividers'),
     stage.findOne('#free-image-transformer'),
     stage.findOne('#creative-frame-transformer'),
+    stage.findOne('#creative-frame-perspective-handle'),
+    stage.findOne('#minecraft-perspective-handle'),
     stage.findOne('#text-transformer'),
     stage.findOne('#gradient-transformer'),
     stage.findOne('#gradient-selection-outline'),

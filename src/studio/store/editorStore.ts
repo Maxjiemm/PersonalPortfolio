@@ -123,7 +123,7 @@ export interface FreeImage {
   rotation: number;
 }
 
-export type TextPreset = 'title' | 'body';
+export type TextPreset = 'title' | 'body' | 'minecraft-tag';
 export const IDE_FONT_FAMILIES = ['Oswald', 'IBM Plex Sans'] as const;
 export const PERSONAL_FONT_FAMILIES = [
   'Cormorant Garamond',
@@ -136,6 +136,7 @@ export const PERSONAL_FONT_FAMILIES = [
   'Bricolage Grotesque',
   'Caveat',
   'Fredoka',
+  'Silkscreen',
 ] as const;
 export type TextFontFamily =
   | (typeof IDE_FONT_FAMILIES)[number]
@@ -162,6 +163,9 @@ export interface TextElement {
   shadow: boolean;
   shadowBlur: number;
   shadowOpacity: number;
+  tagStyle?: 'minecraft';
+  perspectiveYaw?: number;
+  perspectivePitch?: number;
 }
 
 export type GradientDirection =
@@ -232,6 +236,9 @@ export interface CreativeFrame {
   width: number;
   height: number;
   rotation: number;
+  perspectiveYaw?: number;
+  perspectivePitch?: number;
+  meta?: Record<string, number>;
   slots: Record<string, string | null>;
   texts: Record<string, string>;
 }
@@ -342,6 +349,7 @@ interface EditorState {
   updateCreativeFrame: (id: string, changes: Partial<Omit<CreativeFrame, 'id' | 'kind'>>) => void;
   setCreativeFrameSlot: (id: string, slotId: string, imageId: string | null) => void;
   setCreativeFrameText: (id: string, key: string, value: string) => void;
+  setCreativeFrameMeta: (id: string, key: string, value: number) => void;
   duplicateCreativeFrame: (id: string) => void;
   deleteCreativeFrame: (id: string) => void;
   setCreativeFrameLayerOrder: (id: string, order: 'front' | 'back') => void;
@@ -848,6 +856,7 @@ export const useEditorStore = create<EditorState>()(
                   ...frame,
                   id: crypto.randomUUID(),
                   x: frame.x + span * slideWidth,
+                  meta: frame.meta ? { ...frame.meta } : undefined,
                   slots: { ...frame.slots },
                   texts: { ...frame.texts },
                 })),
@@ -1379,6 +1388,11 @@ export const useEditorStore = create<EditorState>()(
             width,
             height,
             rotation: 0,
+            perspectiveYaw: 0,
+            perspectivePitch: 0,
+            meta: kind === 'minecraft-hotbar'
+              ? { hearts: 20, hunger: 20, selectedSlot: 1, xpProgress: 35 }
+              : undefined,
             slots: getDefaultFrameSlots(kind),
             texts: getDefaultFrameTexts(kind),
           };
@@ -1415,6 +1429,14 @@ export const useEditorStore = create<EditorState>()(
               : frame,
           ),
         })),
+      setCreativeFrameMeta: (id, key, value) =>
+        set((state) => ({
+          creativeFrames: state.creativeFrames.map((frame) =>
+            frame.id === id
+              ? { ...frame, meta: { ...(frame.meta ?? {}), [key]: value } }
+              : frame,
+          ),
+        })),
       duplicateCreativeFrame: (id) =>
         set((state) => {
           const frame = state.creativeFrames.find((item) => item.id === id);
@@ -1424,6 +1446,7 @@ export const useEditorStore = create<EditorState>()(
             id: crypto.randomUUID(),
             x: frame.x + 28,
             y: frame.y + 28,
+            meta: frame.meta ? { ...frame.meta } : undefined,
             slots: { ...frame.slots },
             texts: { ...frame.texts },
           };
@@ -1490,26 +1513,51 @@ export const useEditorStore = create<EditorState>()(
         }),
       addText: (preset, position) => {
         const id = crypto.randomUUID();
-        const text: TextElement = {
-          id,
-          text: preset === 'title' ? 'YOUR TITLE' : 'Add your body text',
-          x: position.x,
-          y: position.y,
-          width: preset === 'title' ? 680 : 520,
-          fontFamily: preset === 'title' ? 'Oswald' : 'IBM Plex Sans',
-          fontSize: preset === 'title' ? 88 : 36,
-          fontWeight: preset === 'title' ? 700 : 400,
-          fill: '#ffffff',
-          align: 'left',
-          letterSpacing: 0,
-          lineHeight: preset === 'title' ? 1 : 1.35,
-          opacity: 1,
-          uppercase: preset === 'title',
-          rotation: 0,
-          shadow: false,
-          shadowBlur: 8,
-          shadowOpacity: 0.35,
-        };
+        const isMinecraft = preset === 'minecraft-tag';
+        const text: TextElement = isMinecraft
+          ? {
+              id,
+              text: 'PlayerName',
+              x: position.x,
+              y: position.y,
+              width: 340,
+              fontFamily: 'Silkscreen',
+              fontSize: 34,
+              fontWeight: 400,
+              fill: '#ffffff',
+              align: 'center',
+              letterSpacing: 0,
+              lineHeight: 1.15,
+              opacity: 1,
+              uppercase: false,
+              rotation: 0,
+              shadow: true,
+              shadowBlur: 0,
+              shadowOpacity: 0.9,
+              tagStyle: 'minecraft',
+              perspectiveYaw: 0,
+              perspectivePitch: 0,
+            }
+          : {
+              id,
+              text: preset === 'title' ? 'YOUR TITLE' : 'Add your body text',
+              x: position.x,
+              y: position.y,
+              width: preset === 'title' ? 680 : 520,
+              fontFamily: preset === 'title' ? 'Oswald' : 'IBM Plex Sans',
+              fontSize: preset === 'title' ? 88 : 36,
+              fontWeight: preset === 'title' ? 700 : 400,
+              fill: '#ffffff',
+              align: 'left',
+              letterSpacing: 0,
+              lineHeight: preset === 'title' ? 1 : 1.35,
+              opacity: 1,
+              uppercase: preset === 'title',
+              rotation: 0,
+              shadow: false,
+              shadowBlur: 8,
+              shadowOpacity: 0.35,
+            };
         set((state) => ({
           texts: [...state.texts, text],
           selectedTextId: id,
