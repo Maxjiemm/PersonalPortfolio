@@ -21,6 +21,7 @@ import { SlideNumberLayer } from './SlideNumberLayer';
 import { TextLayer, type TextEditGeometry } from './TextLayer';
 import { TextInlineEditor } from './TextInlineEditor';
 import { PHOTO_DRAG_TYPE, type PhotoAsset } from './PhotoTray';
+import { isSupportedImageFile } from '../utils/photoStorage';
 import { useImageElement } from './useImageElement';
 import { getCellBounds, getDividerLimits, getDividerSegments, type DividerSegment } from '../utils/layoutGeometry';
 import { useTheme } from '../../context/ThemeContext';
@@ -865,7 +866,7 @@ export function SlideStrip({
         if (!point) return;
         const photoId = event.dataTransfer.getData(PHOTO_DRAG_TYPE);
         const files = Array.from(event.dataTransfer.files).filter((file) =>
-          file.type.startsWith('image/'),
+          isSupportedImageFile(file),
         );
         if (framesInteractive && creativeFrames.length > 0) {
           const frameHit = findFrameSlotAtPoint(creativeFrames, point);

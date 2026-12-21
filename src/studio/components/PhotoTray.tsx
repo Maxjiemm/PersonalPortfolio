@@ -1,4 +1,5 @@
 import { ImagePlus, Trash2 } from 'lucide-react';
+import { isSupportedImageFile } from '../utils/photoStorage';
 
 export interface PhotoAsset {
   id: string;
@@ -40,7 +41,7 @@ export function PhotoTray({
       onDrop={(event) => {
         event.preventDefault();
         const files = Array.from(event.dataTransfer.files).filter((file) =>
-          file.type.startsWith('image/'),
+          isSupportedImageFile(file),
         );
         if (files.length > 0) onDropFiles(files);
       }}

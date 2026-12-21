@@ -69,6 +69,7 @@ import {
 import type { TemplateSpan } from './templates/gridTemplates';
 import {
   addPhotosToProject,
+  isSupportedImageFile,
   listPhotos,
   migrateLegacyPhotos,
   releaseProjectPhotos,
@@ -1205,9 +1206,8 @@ function SlideStudioApp() {
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
       const files = Array.from(event.clipboardData?.items ?? [])
-        .filter((item) => item.type.startsWith('image/'))
         .map((item) => item.getAsFile())
-        .filter((file): file is File => file !== null);
+        .filter((file): file is File => file !== null && isSupportedImageFile(file));
       if (files.length === 0) return;
       event.preventDefault();
       void importFiles(files, useEditorStore.getState().selectedCell);
@@ -2646,7 +2646,7 @@ function SlideStudioApp() {
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/*"
+        accept="image/*,.heic,.heif,image/heic,image/heif"
         multiple
         className="visually-hidden-file-input"
         aria-label="Choose photos to add"

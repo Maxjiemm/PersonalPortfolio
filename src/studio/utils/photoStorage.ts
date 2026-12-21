@@ -17,6 +17,46 @@ const DATABASE_VERSION = 1;
 const PHOTO_STORE = 'photos';
 const THUMBNAIL_SIZE = 200;
 const EDIT_IMAGE_SIZE = 1600;
+const HEIC_EXT_RE = /\.(heic|heif)$/i;
+const HEIC_MIME_RE = /^image\/(heic|heif|heic-sequence|heif-sequence)$/i;
+
+export function isHeicFile(file: Pick<File, 'type' | 'name'>): boolean {
+  return HEIC_MIME_RE.test(file.type || '') || HEIC_EXT_RE.test(file.name || '');
+}
+
+export function isSupportedImageFile(file: Pick<File, 'type' | 'name'>): boolean {
+  return (file.type || '').startsWith('image/') || isHeicFile(file);
+}
+
+async function normalizeImageBlob(file: File): Promise<{ blob: Blob; type: string }> {
+  if (!isHeicFile(file)) {
+    return { blob: file, type: file.type || 'image/jpeg' };
+  }
+  try {
+    const { default: heic2any } = await import('heic2any');
+    const converted = await heic2any({
+      blob: file,
+      toType: 'image/jpeg',
+      quality: 0.94,
+    });
+    const resultBlob = Array.isArray(converted) ? converted[0] : converted;
+    if (resultBlob) {
+      return { blob: resultBlob, type: resultBlob.type || 'image/jpeg' };
+    }
+  } catch (error) {
+    // heic2any throws code 1 when the file is actually already browser-readable (e.g. a renamed JPEG).
+    const code = typeof error === 'object' && error !== null && 'code' in error
+      ? (error as { code?: unknown }).code
+      : undefined;
+    if (code === 1) {
+      return { blob: file, type: file.type || 'image/jpeg' };
+    }
+    throw new Error(
+      `Could not decode HEIC image${file.name ? ` (${file.name})` : ''}. Try exporting as JPEG if this file uses an unsupported HEIF variant.`,
+    );
+  }
+  return { blob: file, type: file.type || 'image/jpeg' };
+}
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
@@ -129,18 +169,19 @@ async function persistPhotoUpdate(photo: StoredPhoto): Promise<void> {
 }
 
 export async function savePhoto(file: File, projectId?: string): Promise<StoredPhoto> {
-  if (!file.type.startsWith('image/')) {
+  if (!isSupportedImageFile(file)) {
     throw new Error(`${file.name || 'The selected file'} is not an image.`);
   }
 
-  const { thumbnail, editBlob, width, height } = await createPhotoPreviews(file);
+  const { blob: normalizedBlob, type: normalizedType } = await normalizeImageBlob(file);
+  const { thumbnail, editBlob, width, height } = await createPhotoPreviews(normalizedBlob);
   const photo: StoredPhoto = {
     id: crypto.randomUUID(),
     name: file.name || 'Untitled image',
-    type: file.type,
+    type: normalizedType,
     width,
     height,
-    blob: file,
+    blob: normalizedBlob,
     editBlob,
     thumbnail,
     createdAt: Date.now(),

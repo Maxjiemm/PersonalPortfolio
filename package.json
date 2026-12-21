@@ -23,6 +23,7 @@
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "file-saver": "^2.0.5",
+    "heic2any": "^0.0.4",
     "jszip": "^3.10.2",
     "konva": "^10.14.0",
     "lucide-react": "^0.546.0",
