@@ -42,6 +42,7 @@ function renderSlide({
     stage.findOne('#manual-canvas-guides'),
     stage.findOne('#grid-dividers'),
     stage.findOne('#free-image-transformer'),
+    stage.findOne('#creative-frame-transformer'),
     stage.findOne('#text-transformer'),
     stage.findOne('#gradient-transformer'),
     stage.findOne('#gradient-selection-outline'),

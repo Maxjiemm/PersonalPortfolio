@@ -15,6 +15,7 @@ import {
   Download,
   Eye,
   FolderOpen,
+  Frame,
   Heart,
   HelpCircle,
   Images,
@@ -45,6 +46,8 @@ import { useTheme } from '../context/ThemeContext';
 import { ensureEditorFonts } from './utils/fontLoader';
 import './slide-studio.css';
 import { GradientPanel } from './components/GradientPanel';
+import { FramesPanel } from './components/FramesPanel';
+import { LayersPopover } from './components/LayersPopover';
 import { PhotoTray, type PhotoAsset } from './components/PhotoTray';
 import { Toast } from './components/Toast';
 import { SlideNumberPanel } from './components/SlideNumberPanel';
@@ -83,17 +86,21 @@ import {
 import type { ExportImageFormat } from './utils/exportSlides';
 import { preloadImageSources } from './components/useImageElement';
 import { getCellBounds } from './utils/layoutGeometry';
+import { getCreativeFrameDefinition, type CreativeFrameKind } from './templates/creativeFrames';
 
 const ACTIVE_PROJECT_KEY = 'slide-studio-active-project-v1';
+const STUDIO_MODE_KEY = 'slide-studio-mode-v1';
+type StudioMode = 'personal' | 'professional';
 const LazySlideStrip = lazy(() =>
   import('./components/SlideStrip').then((module) => ({ default: module.SlideStrip })),
 );
 
-type ToolId = 'canvas' | 'layout' | 'photos' | 'text' | 'overlay';
+type ToolId = 'canvas' | 'layout' | 'photos' | 'text' | 'frames' | 'overlay';
 
 const TOOLS: Array<{ id: ToolId; label: string; icon: LucideIcon }> = [
   { id: 'layout', label: 'Layout', icon: LayoutGrid },
   { id: 'photos', label: 'Photos', icon: Images },
+  { id: 'frames', label: 'Frames', icon: Frame },
   { id: 'text', label: 'Text', icon: Type },
   { id: 'overlay', label: 'Overlay', icon: Layers },
   { id: 'canvas', label: 'Canvas', icon: SlidersHorizontal },
@@ -115,6 +122,9 @@ function referencedPhotoIds(document: EditorDocument): Set<string> {
       layout.cells.flatMap((cell) => cell.imageId ? [cell.imageId] : []),
     ),
     ...document.freeImages.map((image) => image.imageId),
+    ...(document.creativeFrames ?? []).flatMap((frame) =>
+      Object.values(frame.slots).filter((id): id is string => Boolean(id)),
+    ),
   ]);
 }
 
@@ -198,6 +208,7 @@ function SlideStudioApp() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
   const pendingCellRef = useRef<CellSelection | null>(null);
+  const pendingFrameSlotRef = useRef<{ frameId: string; slotId: string } | null>(null);
   const photoUrlsRef = useRef<string[]>([]);
   const photoAssetsRef = useRef(new Map<string, PhotoAsset>());
   const photoRefreshIdRef = useRef(0);
@@ -207,10 +218,40 @@ function SlideStudioApp() {
   const clipboardRef = useRef<
     | { type: 'text'; value: ReturnType<typeof useEditorStore.getState>['texts'][number] }
     | { type: 'image'; value: ReturnType<typeof useEditorStore.getState>['freeImages'][number] }
+    | { type: 'frame'; value: ReturnType<typeof useEditorStore.getState>['creativeFrames'][number] }
     | { type: 'gradient'; value: ReturnType<typeof useEditorStore.getState>['gradients'][number] }
     | { type: 'cell'; imageId: string | null }
     | null
   >(null);
+  const [studioMode, setStudioMode] = useState<StudioMode>(() => {
+    try {
+      return localStorage.getItem(STUDIO_MODE_KEY) === 'professional' ? 'professional' : 'personal';
+    } catch {
+      return 'personal';
+    }
+  });
+  const isPersonalMode = studioMode === 'personal';
+  const visibleTools = TOOLS.filter((item) =>
+    isPersonalMode ? item.id !== 'overlay' : item.id !== 'frames',
+  );
+
+  const updateStudioMode = (nextMode: StudioMode) => {
+    setStudioMode(nextMode);
+    try {
+      localStorage.setItem(STUDIO_MODE_KEY, nextMode);
+    } catch {
+      // ignore storage errors
+    }
+    if (nextMode === 'personal') {
+      setSelectedGradientId(null);
+      setTool((current) => (current === 'overlay' ? 'layout' : current));
+    } else {
+      setSelectedFrameId(null);
+      setLayersMenuOpen(false);
+      setTool((current) => (current === 'frames' ? 'layout' : current));
+    }
+  };
+
   const [scale, setScale] = useState(1);
   const [exporting, setExporting] = useState(false);
   const [exportMessage, setExportMessage] = useState('');
@@ -269,6 +310,8 @@ function SlideStudioApp() {
   );
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const viewMenuRef = useRef<HTMLDivElement>(null);
+  const [layersMenuOpen, setLayersMenuOpen] = useState(false);
+  const layersMenuRef = useRef<HTMLDivElement>(null);
   const [cropTarget, setCropTarget] = useState<CellSelection | null>(null);
   const [swapMode, setSwapMode] = useState(false);
   const [pendingTextPreset, setPendingTextPreset] = useState<TextPreset | null>(null);
@@ -293,9 +336,11 @@ function SlideStudioApp() {
     backgroundGradients,
     layouts,
     freeImages,
+    creativeFrames,
     texts,
     gradients,
     selectedCell,
+    selectedFrameId,
     selectedTextId,
     selectedGradientId,
     gradientsVisible,
@@ -342,6 +387,16 @@ function SlideStudioApp() {
     duplicateFreeImage,
     deleteFreeImage,
     setSelectedFreeImageId,
+    addCreativeFrame,
+    updateCreativeFrame,
+    setCreativeFrameSlot,
+    setCreativeFrameText,
+    duplicateCreativeFrame,
+    deleteCreativeFrame,
+    setCreativeFrameLayerOrder,
+    moveCreativeFrameStep,
+    reorderCreativeFrame,
+    setSelectedFrameId,
     addText,
     updateText,
     setSelectedTextId,
@@ -447,6 +502,24 @@ function SlideStudioApp() {
   }, [viewMenuOpen]);
 
   useEffect(() => {
+    if (!layersMenuOpen) return undefined;
+    const close = (event: PointerEvent) => {
+      if (layersMenuRef.current && !layersMenuRef.current.contains(event.target as Node)) {
+        setLayersMenuOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLayersMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [layersMenuOpen]);
+
+  useEffect(() => {
     if (!cropTarget && !swapMode) return undefined;
     const closeModesOnEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' || event.key === 'Enter') {
@@ -473,6 +546,10 @@ function SlideStudioApp() {
   };
 
   const handleGradientSelect = (id: string | null) => {
+    if (isPersonalMode) {
+      setSelectedGradientId(null);
+      return;
+    }
     setSelectedGradientId(id);
     const gradient = gradients.find((candidate) => candidate.id === id);
     if (!gradient) return;
@@ -493,8 +570,36 @@ function SlideStudioApp() {
     setTemplateStart(activeLayout ? Number(activeLayout[0]) : nextActiveSlide);
   };
 
+  const selectedFrame = creativeFrames.find((frame) => frame.id === selectedFrameId) ?? null;
+
+  const handleAddCreativeFrame = (kind: CreativeFrameKind) => {
+    addCreativeFrame(kind, activeSlide);
+    setTool('frames');
+  };
+
+  const handleFrameSelect = (id: string) => {
+    if (!isPersonalMode) return;
+    setSelectedFrameId(id);
+    setTool('frames');
+  };
+
+  const handleAutoFillFrameSlots = (frameId: string) => {
+    const frame = creativeFrames.find((item) => item.id === frameId);
+    if (!frame || photos.length === 0) return;
+    const def = getCreativeFrameDefinition(frame.kind);
+    let photoIdx = 0;
+    for (const slot of def.slots) {
+      if (!frame.slots[slot.id]) {
+        const photo = photos[photoIdx % photos.length];
+        setCreativeFrameSlot(frameId, slot.id, photo.id);
+        photoIdx += 1;
+      }
+    }
+  };
+
   const hasSpanningContent = () =>
     freeImages.some((image) => Math.floor(image.x / slideWidth) !== Math.floor((image.x + image.width) / slideWidth)) ||
+    creativeFrames.some((frame) => Math.floor(frame.x / slideWidth) !== Math.floor((frame.x + frame.width) / slideWidth)) ||
     texts.some((text) => Math.floor(text.x / slideWidth) !== Math.floor((text.x + text.width) / slideWidth)) ||
     gradients.some((gradient) =>
       gradient.target.type === 'free' &&
@@ -1039,6 +1144,7 @@ function SlideStudioApp() {
     files: File[],
     target: CellSelection | null,
     point?: { x: number; y: number },
+    frameSlotTarget?: { frameId: string; slotId: string } | null,
   ) => {
     if (files.length === 0) return;
     const saved: StoredPhoto[] = [];
@@ -1055,7 +1161,10 @@ function SlideStudioApp() {
     if (saved.length > 0) {
       try {
         await refreshPhotos();
-        if (target) {
+        if (frameSlotTarget) {
+          setCreativeFrameSlot(frameSlotTarget.frameId, frameSlotTarget.slotId, saved[0].id);
+          setSelectedFrameId(frameSlotTarget.frameId);
+        } else if (target) {
           setCellImage(target.slideIndex, target.cellId, saved[0].id);
           selectSlide(target.activeSlide ?? target.slideIndex);
           setSelectedCell(target);
@@ -1071,7 +1180,7 @@ function SlideStudioApp() {
     if (errors.length > 0) {
       setLibraryMessage(`Some images could not be added: ${errors.join(' · ')}`);
     }
-  }, [freeImageMode, placeFreePhoto, refreshPhotos, selectSlide, setCellImage, setSelectedCell]);
+  }, [freeImageMode, placeFreePhoto, refreshPhotos, selectSlide, setCellImage, setCreativeFrameSlot, setSelectedCell, setSelectedFrameId]);
 
   useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
@@ -1106,6 +1215,7 @@ function SlideStudioApp() {
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (previewOpen) return;
       const target = event.target;
       if (
         target instanceof HTMLElement &&
@@ -1116,6 +1226,7 @@ function SlideStudioApp() {
       const command = event.ctrlKey || event.metaKey;
       const selectedTextItem = state.texts.find((text) => text.id === state.selectedTextId);
       const selectedImage = state.freeImages.find((image) => image.id === state.selectedFreeImageId);
+      const selectedFrameItem = state.creativeFrames.find((frame) => frame.id === state.selectedFrameId);
       const selectedGradientItem = state.gradients.find((gradient) => gradient.id === state.selectedGradientId);
       if (event.key === '?' || (event.shiftKey && event.key === '/')) {
         event.preventDefault();
@@ -1130,6 +1241,7 @@ function SlideStudioApp() {
       } else if (command && event.key.toLowerCase() === 'c') {
         if (selectedTextItem) clipboardRef.current = { type: 'text', value: { ...selectedTextItem } };
         else if (selectedImage) clipboardRef.current = { type: 'image', value: { ...selectedImage } };
+        else if (selectedFrameItem) clipboardRef.current = { type: 'frame', value: { ...selectedFrameItem } };
         else if (selectedGradientItem) clipboardRef.current = { type: 'gradient', value: { ...selectedGradientItem } };
         else if (state.selectedCell) {
           const cell = state.layouts[state.selectedCell.slideIndex]?.cells.find(
@@ -1146,6 +1258,8 @@ function SlideStudioApp() {
           duplicateText(clipboard.value.id);
         } else if (clipboard.type === 'image' && state.freeImages.some((image) => image.id === clipboard.value.id)) {
           duplicateFreeImage(clipboard.value.id);
+        } else if (clipboard.type === 'frame' && state.creativeFrames.some((frame) => frame.id === clipboard.value.id)) {
+          duplicateCreativeFrame(clipboard.value.id);
         } else if (clipboard.type === 'gradient' && state.gradients.some((gradient) => gradient.id === clipboard.value.id)) {
           duplicateGradient(clipboard.value.id);
         } else if (clipboard.type === 'cell' && state.selectedCell) {
@@ -1154,12 +1268,14 @@ function SlideStudioApp() {
       } else if (command && event.key.toLowerCase() === 'd') {
         if (selectedTextItem) duplicateText(selectedTextItem.id);
         else if (selectedImage) duplicateFreeImage(selectedImage.id);
+        else if (selectedFrameItem) duplicateCreativeFrame(selectedFrameItem.id);
         else if (selectedGradientItem) duplicateGradient(selectedGradientItem.id);
         else return;
         event.preventDefault();
       } else if (event.key === 'Delete' || event.key === 'Backspace') {
         if (selectedTextItem) deleteText(selectedTextItem.id);
         else if (selectedImage) deleteFreeImage(selectedImage.id);
+        else if (selectedFrameItem) deleteCreativeFrame(selectedFrameItem.id);
         else if (selectedGradientItem) deleteGradient(selectedGradientItem.id);
         else if (state.selectedCell) setCellImage(state.selectedCell.slideIndex, state.selectedCell.cellId, null);
         else return;
@@ -1170,6 +1286,7 @@ function SlideStudioApp() {
         const y = event.key === 'ArrowUp' ? -distance : event.key === 'ArrowDown' ? distance : 0;
         if (selectedTextItem) updateText(selectedTextItem.id, { x: selectedTextItem.x + x, y: selectedTextItem.y + y });
         else if (selectedImage) updateFreeImage(selectedImage.id, { x: selectedImage.x + x, y: selectedImage.y + y });
+        else if (selectedFrameItem) updateCreativeFrame(selectedFrameItem.id, { x: selectedFrameItem.x + x, y: selectedFrameItem.y + y });
         else return;
         event.preventDefault();
       }
@@ -1178,15 +1295,19 @@ function SlideStudioApp() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    deleteCreativeFrame,
     deleteFreeImage,
     deleteGradient,
     deleteText,
+    previewOpen,
+    duplicateCreativeFrame,
     duplicateFreeImage,
     duplicateGradient,
     duplicateText,
     redo,
     setCellImage,
     undo,
+    updateCreativeFrame,
     updateFreeImage,
     updateText,
   ]);
@@ -1209,6 +1330,22 @@ function SlideStudioApp() {
 
   const openPhotoPicker = (target: CellSelection | null = null) => {
     pendingCellRef.current = target;
+    pendingFrameSlotRef.current = null;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+      fileInputRef.current.click();
+    }
+  };
+
+  const openFrameSlotPhotoPicker = (frameId: string, slotId: string, useSelectedTrayPhoto = false) => {
+    setSelectedFrameId(frameId);
+    setTool('frames');
+    if (useSelectedTrayPhoto && selectedPhotoId) {
+      setCreativeFrameSlot(frameId, slotId, selectedPhotoId);
+      return;
+    }
+    pendingCellRef.current = null;
+    pendingFrameSlotRef.current = { frameId, slotId };
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
       fileInputRef.current.click();
@@ -1508,7 +1645,7 @@ function SlideStudioApp() {
 
       <div className="editor" onScroll={resetViewportScroll}>
         <nav className="tool-rail" aria-label="Editor tools">
-          {TOOLS.map(({ id, label, icon: Icon }) => (
+          {visibleTools.map(({ id, label, icon: Icon }) => (
             <button
               type="button"
               key={id}
@@ -1645,66 +1782,72 @@ function SlideStudioApp() {
                         <option value="">No background image</option>
                         {photos.map((photo) => <option key={photo.id} value={photo.id}>{photo.name}</option>)}
                       </select>
-                      <button
-                        type="button"
-                        className={`btn btn-quiet${backgroundGradients[activeSlide] ? ' is-active' : ''}`}
-                        onClick={() => setBackgroundGradient(
-                          backgroundGradients[activeSlide]
-                            ? null
-                            : { startColor: '#000000', endColor: '#1a1a1a', direction: 'vertical' },
-                        )}
-                        aria-pressed={Boolean(backgroundGradients[activeSlide])}
-                      >
-                        {backgroundGradients[activeSlide] ? 'Remove background gradient' : 'Add background gradient'}
-                      </button>
-                      {backgroundGradients[activeSlide] && (
-                        <div className="gradient-stops">
-                          <label className="mini-color" title="Start color">
-                            <input
-                              type="color"
-                              aria-label="Background gradient start color"
-                              value={backgroundGradients[activeSlide]?.startColor ?? '#000000'}
-                              onChange={(event) => setBackgroundGradient({
-                                ...backgroundGradients[activeSlide]!,
-                                startColor: event.target.value,
-                              })}
-                            />
-                          </label>
-                          <label className="mini-color" title="End color">
-                            <input
-                              type="color"
-                              aria-label="Background gradient end color"
-                              value={backgroundGradients[activeSlide]?.endColor ?? '#1a1a1a'}
-                              onChange={(event) => setBackgroundGradient({
-                                ...backgroundGradients[activeSlide]!,
-                                endColor: event.target.value,
-                              })}
-                            />
-                          </label>
-                          <select
-                            className="select-control"
-                            aria-label="Background gradient direction"
-                            value={backgroundGradients[activeSlide]?.direction ?? 'vertical'}
-                            onChange={(event) => setBackgroundGradient({
-                              ...backgroundGradients[activeSlide]!,
-                              direction: event.target.value as 'vertical' | 'horizontal',
-                            })}
+                      {!isPersonalMode && (
+                        <>
+                          <button
+                            type="button"
+                            className={`btn btn-quiet${backgroundGradients[activeSlide] ? ' is-active' : ''}`}
+                            onClick={() => setBackgroundGradient(
+                              backgroundGradients[activeSlide]
+                                ? null
+                                : { startColor: '#000000', endColor: '#1a1a1a', direction: 'vertical' },
+                            )}
+                            aria-pressed={Boolean(backgroundGradients[activeSlide])}
                           >
-                            <option value="vertical">Vertical</option>
-                            <option value="horizontal">Horizontal</option>
-                          </select>
-                        </div>
+                            {backgroundGradients[activeSlide] ? 'Remove background gradient' : 'Add background gradient'}
+                          </button>
+                          {backgroundGradients[activeSlide] && (
+                            <div className="gradient-stops">
+                              <label className="mini-color" title="Start color">
+                                <input
+                                  type="color"
+                                  aria-label="Background gradient start color"
+                                  value={backgroundGradients[activeSlide]?.startColor ?? '#000000'}
+                                  onChange={(event) => setBackgroundGradient({
+                                    ...backgroundGradients[activeSlide]!,
+                                    startColor: event.target.value,
+                                  })}
+                                />
+                              </label>
+                              <label className="mini-color" title="End color">
+                                <input
+                                  type="color"
+                                  aria-label="Background gradient end color"
+                                  value={backgroundGradients[activeSlide]?.endColor ?? '#1a1a1a'}
+                                  onChange={(event) => setBackgroundGradient({
+                                    ...backgroundGradients[activeSlide]!,
+                                    endColor: event.target.value,
+                                  })}
+                                />
+                              </label>
+                              <select
+                                className="select-control"
+                                aria-label="Background gradient direction"
+                                value={backgroundGradients[activeSlide]?.direction ?? 'vertical'}
+                                onChange={(event) => setBackgroundGradient({
+                                  ...backgroundGradients[activeSlide]!,
+                                  direction: event.target.value as 'vertical' | 'horizontal',
+                                })}
+                              >
+                                <option value="vertical">Vertical</option>
+                                <option value="horizontal">Horizontal</option>
+                              </select>
+                            </div>
+                          )}
+                        </>
                       )}
                     </div>
                   </section>
 
-                  <SlideNumberPanel
-                    activeSlide={activeSlide}
-                    settings={slideNumberSettings}
-                    override={slideNumberOverrides[activeSlide] ?? 'follow'}
-                    onUpdate={updateSlideNumberSettings}
-                    onOverrideChange={(override) => setSlideNumberOverride(activeSlide, override)}
-                  />
+                  {!isPersonalMode && (
+                    <SlideNumberPanel
+                      activeSlide={activeSlide}
+                      settings={slideNumberSettings}
+                      override={slideNumberOverrides[activeSlide] ?? 'follow'}
+                      onUpdate={updateSlideNumberSettings}
+                      onOverrideChange={(override) => setSlideNumberOverride(activeSlide, override)}
+                    />
+                  )}
                 </>
               )}
 
@@ -1839,7 +1982,6 @@ function SlideStudioApp() {
                             <select
                               className="select-control"
                               value={layout.borderPlacement ?? 'inside'}
-                              disabled={layout.polaroid}
                               onChange={(event) =>
                                 setLayoutSettings(layoutStart, {
                                   borderPlacement: event.target.value as 'inside' | 'outside',
@@ -1861,14 +2003,6 @@ function SlideStudioApp() {
                             />
                           </label>
                         </div>
-                        <label className="check-row">
-                          <input
-                            type="checkbox"
-                            checked={layout.polaroid ?? false}
-                            onChange={(event) => setLayoutSettings(layoutStart, { polaroid: event.target.checked })}
-                          />
-                          <span>Polaroid frames</span>
-                        </label>
                         <label className="check-row">
                           <input
                             type="checkbox"
@@ -1898,6 +2032,23 @@ function SlideStudioApp() {
                 />
               )}
 
+              {isPersonalMode && tool === 'frames' && (
+                <FramesPanel
+                  frames={creativeFrames}
+                  selected={selectedFrame}
+                  photos={photos}
+                  onAddFrame={handleAddCreativeFrame}
+                  onSelectFrame={handleFrameSelect}
+                  onPickSlotPhoto={(frameId, slotId) => openFrameSlotPhotoPicker(frameId, slotId, false)}
+                  onClearSlotPhoto={(frameId, slotId) => setCreativeFrameSlot(frameId, slotId, null)}
+                  onAutoFillSlots={handleAutoFillFrameSlots}
+                  onUpdateText={setCreativeFrameText}
+                  onDuplicate={duplicateCreativeFrame}
+                  onDelete={deleteCreativeFrame}
+                  onLayerOrder={setCreativeFrameLayerOrder}
+                />
+              )}
+
               {tool === 'text' && (
                 <TextPropertiesPanel
                   selected={selectedText}
@@ -1915,7 +2066,7 @@ function SlideStudioApp() {
                 />
               )}
 
-              {tool === 'overlay' && (
+              {!isPersonalMode && tool === 'overlay' && (
                 <GradientPanel
                   gradients={gradients}
                   selected={selectedGradient}
@@ -2094,6 +2245,23 @@ function SlideStudioApp() {
               <button type="button" className="btn btn-ghost" onClick={() => void openInstagramPreview()}>
                 <Smartphone size={15} /> <span>Preview</span>
               </button>
+
+              <div className="segmented studio-mode-toggle" role="group" aria-label="Studio workspace mode">
+                <button
+                  type="button"
+                  className={isPersonalMode ? 'is-active' : ''}
+                  aria-pressed={isPersonalMode}
+                  onClick={() => updateStudioMode('personal')}
+                  title="Personal mode — streamlined UI without gradient or slide-number controls"
+                >Personal</button>
+                <button
+                  type="button"
+                  className={!isPersonalMode ? 'is-active' : ''}
+                  aria-pressed={!isPersonalMode}
+                  onClick={() => updateStudioMode('professional')}
+                  title="Professional mode — shows gradient overlays, background gradients, and slide numbers/arrows"
+                >Professional</button>
+              </div>
             </div>
 
             {cropTarget && cropCell && (
@@ -2175,6 +2343,18 @@ function SlideStudioApp() {
                   onPlaceText={handlePlaceText}
                   onTextSelect={handleTextSelect}
                   onGradientSelect={handleGradientSelect}
+                  framesInteractive={isPersonalMode}
+                  onFrameSelect={handleFrameSelect}
+                  onFrameSlotClick={(frameId, slotId) => openFrameSlotPhotoPicker(frameId, slotId, true)}
+                  onDropPhotoToFrameSlot={(photoId, frameId, slotId) => {
+                    setSelectedPhotoId(photoId);
+                    setCreativeFrameSlot(frameId, slotId, photoId);
+                    setSelectedFrameId(frameId);
+                    setTool('frames');
+                  }}
+                  onDropFilesToFrameSlot={(files, frameId, slotId) => {
+                    void importFiles(files, null, undefined, { frameId, slotId });
+                  }}
                   textEditSession={textEditSession}
                   onTextEditStart={(id, geometry) => {
                     setSelectedTextId(id);
@@ -2255,6 +2435,48 @@ function SlideStudioApp() {
               >
                 <ChevronRight size={17} />
               </button>
+              {isPersonalMode && (
+                <div className="layers-menu-wrap" ref={layersMenuRef}>
+                  <button
+                    type="button"
+                    className={`icon-btn layers-trigger-btn${layersMenuOpen ? ' is-active' : ''}`}
+                    aria-label="Frame layers"
+                    aria-expanded={layersMenuOpen}
+                    aria-haspopup="dialog"
+                    title="Frame layers (reorder front to back)"
+                    onClick={() => setLayersMenuOpen((open) => !open)}
+                  >
+                    <Layers size={16} />
+                    {creativeFrames.length > 0 && (
+                      <span className="layers-count-badge">{creativeFrames.length}</span>
+                    )}
+                  </button>
+                  {layersMenuOpen && (
+                    <LayersPopover
+                      frames={creativeFrames}
+                      selectedFrameId={selectedFrameId}
+                      photosById={new Map(photos.map((photo) => [photo.id, photo]))}
+                      slideWidth={slideWidth}
+                      slideCount={slideCount}
+                      onSelect={(id) => {
+                        const target = creativeFrames.find((frame) => frame.id === id);
+                        handleFrameSelect(id);
+                        if (target) {
+                          selectSlide(Math.max(0, Math.min(
+                            slideCount - 1,
+                            Math.floor((target.x + target.width / 2) / slideWidth),
+                          )));
+                        }
+                      }}
+                      onMoveStep={moveCreativeFrameStep}
+                      onReorder={reorderCreativeFrame}
+                      onDuplicate={duplicateCreativeFrame}
+                      onDelete={deleteCreativeFrame}
+                      onClose={() => setLayersMenuOpen(false)}
+                    />
+                  )}
+                </div>
+              )}
               <button
                 type="button"
                 className="icon-btn"
@@ -2303,8 +2525,9 @@ function SlideStudioApp() {
         aria-label="Choose photos to add"
         onChange={(event) => {
           const files = Array.from(event.target.files ?? []);
-          void importFiles(files, pendingCellRef.current);
+          void importFiles(files, pendingCellRef.current, undefined, pendingFrameSlotRef.current);
           pendingCellRef.current = null;
+          pendingFrameSlotRef.current = null;
         }}
       />
       <input
@@ -2478,7 +2701,7 @@ function SlideStudioApp() {
         const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
           if (previewLoading || previewImages.length === 0) return;
           if (event.pointerType === 'mouse' && event.button !== 0) return;
-          if (event.target instanceof HTMLElement && event.target.closest('button')) return;
+          if (event.target instanceof Element && event.target.closest('button')) return;
           event.currentTarget.setPointerCapture(event.pointerId);
           previewDragRef.current = {
             pointerId: event.pointerId,
@@ -2651,9 +2874,15 @@ function SlideStudioApp() {
                       type="button"
                       className="instagram-edge-arrow is-prev"
                       aria-label="Previous slide"
-                      onClick={() => setPreviewSlide((current) => Math.max(0, current - 1))}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setPreviewDragging(false);
+                        setPreviewDragOffset(0);
+                        setPreviewSlide((current) => Math.max(0, current - 1));
+                      }}
                     >
-                      <ChevronLeft size={16} strokeWidth={2.5} />
+                      <ChevronLeft size={16} strokeWidth={2.5} aria-hidden="true" />
                     </button>
                   )}
 
@@ -2662,9 +2891,15 @@ function SlideStudioApp() {
                       type="button"
                       className="instagram-edge-arrow is-next"
                       aria-label="Next slide"
-                      onClick={() => setPreviewSlide((current) => Math.min(slideCount - 1, current + 1))}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        setPreviewDragging(false);
+                        setPreviewDragOffset(0);
+                        setPreviewSlide((current) => Math.min(slideCount - 1, current + 1));
+                      }}
                     >
-                      <ChevronRight size={16} strokeWidth={2.5} />
+                      <ChevronRight size={16} strokeWidth={2.5} aria-hidden="true" />
                     </button>
                   )}
 

@@ -2,6 +2,12 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { GRID_TEMPLATES } from '../templates/gridTemplates';
 import type { TemplateCell, TemplateSpan } from '../templates/gridTemplates';
+import {
+  getCreativeFrameDefinition,
+  getDefaultFrameSlots,
+  getDefaultFrameTexts,
+  type CreativeFrameKind,
+} from '../templates/creativeFrames';
 
 export const BRAND_SWATCHES = [
   { name: 'Red', value: '#ed1a37' },
@@ -50,10 +56,15 @@ function isUntouchedDefaultCanvas(
   doc: Pick<
     EditorDocument,
     'backgrounds' | 'backgroundImages' | 'backgroundGradients' | 'layouts' | 'freeImages' | 'texts' | 'gradients'
-  > & { backgroundCustomized?: boolean },
+  > & { backgroundCustomized?: boolean; creativeFrames?: CreativeFrame[] },
 ): boolean {
   if (doc.backgroundCustomized) return false;
-  if (doc.freeImages.length > 0 || doc.texts.length > 0 || doc.gradients.length > 0) return false;
+  if (
+    doc.freeImages.length > 0 ||
+    doc.texts.length > 0 ||
+    doc.gradients.length > 0 ||
+    (doc.creativeFrames?.length ?? 0) > 0
+  ) return false;
   if (doc.backgroundImages.some(Boolean) || doc.backgroundGradients.some(Boolean)) return false;
   if (Object.values(doc.layouts).some((layout) => layout.cells.some((cell) => Boolean(cell.imageId)))) return false;
   return doc.backgrounds.every((bg) => isDefaultBackgroundHex(bg));
@@ -213,6 +224,18 @@ export interface SlideNumberSettings {
   startNumber: number;
 }
 
+export interface CreativeFrame {
+  id: string;
+  kind: CreativeFrameKind;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rotation: number;
+  slots: Record<string, string | null>;
+  texts: Record<string, string>;
+}
+
 export interface EditorDocument {
   format: CanvasFormat;
   backgrounds: string[];
@@ -220,6 +243,7 @@ export interface EditorDocument {
   backgroundGradients: Array<BackgroundGradient | null>;
   layouts: Record<number, SlideLayout>;
   freeImages: FreeImage[];
+  creativeFrames?: CreativeFrame[];
   texts: TextElement[];
   gradients: GradientOverlay[];
   canvasGuides: CanvasGuide[];
@@ -259,6 +283,7 @@ interface EditorState {
   backgroundGradients: Array<BackgroundGradient | null>;
   layouts: Record<number, SlideLayout>;
   freeImages: FreeImage[];
+  creativeFrames: CreativeFrame[];
   texts: TextElement[];
   gradients: GradientOverlay[];
   canvasGuides: CanvasGuide[];
@@ -270,6 +295,7 @@ interface EditorState {
   freeImageMode: boolean;
   selectedCell: CellSelection | null;
   selectedFreeImageId: string | null;
+  selectedFrameId: string | null;
   selectedTextId: string | null;
   selectedGradientId: string | null;
   gradientsVisible: boolean;
@@ -312,6 +338,16 @@ interface EditorState {
   duplicateFreeImage: (id: string) => void;
   deleteFreeImage: (id: string) => void;
   setSelectedFreeImageId: (id: string | null) => void;
+  addCreativeFrame: (kind: CreativeFrameKind, slideIndex?: number) => string;
+  updateCreativeFrame: (id: string, changes: Partial<Omit<CreativeFrame, 'id' | 'kind'>>) => void;
+  setCreativeFrameSlot: (id: string, slotId: string, imageId: string | null) => void;
+  setCreativeFrameText: (id: string, key: string, value: string) => void;
+  duplicateCreativeFrame: (id: string) => void;
+  deleteCreativeFrame: (id: string) => void;
+  setCreativeFrameLayerOrder: (id: string, order: 'front' | 'back') => void;
+  moveCreativeFrameStep: (id: string, direction: 'forward' | 'backward') => void;
+  reorderCreativeFrame: (fromId: string, toId: string) => void;
+  setSelectedFrameId: (id: string | null) => void;
   addText: (preset: TextPreset, position: Pick<TextElement, 'x' | 'y'>) => string;
   updateText: (id: string, changes: Partial<Omit<TextElement, 'id'>>) => void;
   setSelectedTextId: (id: string | null) => void;
@@ -345,6 +381,7 @@ function documentFromState(state: EditorState): EditorDocument {
     backgroundGradients: state.backgroundGradients,
     layouts: state.layouts,
     freeImages: state.freeImages,
+    creativeFrames: state.creativeFrames,
     texts: state.texts,
     gradients: state.gradients,
     canvasGuides: state.canvasGuides,
@@ -369,6 +406,7 @@ export function createBlankEditorDocument(): EditorDocument {
     backgroundGradients: [null, null, null],
     layouts: {},
     freeImages: [],
+    creativeFrames: [],
     texts: [],
     gradients: [],
     canvasGuides: [],
@@ -434,8 +472,10 @@ export const useEditorStore = create<EditorState>()(
       const applyHistoryDocument = (document: EditorDocument) => {
         baseSet({
           ...cloneEditorDocument(document),
+          creativeFrames: document.creativeFrames ?? [],
           selectedCell: null,
           selectedFreeImageId: null,
+          selectedFrameId: null,
           selectedTextId: null,
           selectedGradientId: null,
           history: { canUndo: past.length > 0, canRedo: future.length > 0 },
@@ -452,6 +492,7 @@ export const useEditorStore = create<EditorState>()(
       backgroundGradients: [null, null, null],
       layouts: {},
       freeImages: [],
+      creativeFrames: [],
       texts: [],
       gradients: [],
       canvasGuides: [],
@@ -463,6 +504,7 @@ export const useEditorStore = create<EditorState>()(
       freeImageMode: false,
       selectedCell: null,
       selectedFreeImageId: null,
+      selectedFrameId: null,
       selectedTextId: null,
       selectedGradientId: null,
       gradientsVisible: true,
@@ -508,11 +550,13 @@ export const useEditorStore = create<EditorState>()(
         baseSet({
           ...cloned,
           backgrounds,
+          creativeFrames: cloned.creativeFrames ?? [],
           backgroundCustomized: cloned.backgroundCustomized ?? !untouched,
           canvasGuides: cloned.canvasGuides ?? [],
           activeSlide: Math.max(0, Math.min(backgrounds.length - 1, cloned.activeSlide)),
           selectedCell: null,
           selectedFreeImageId: null,
+          selectedFrameId: null,
           selectedTextId: null,
           selectedGradientId: null,
           history: { canUndo: false, canRedo: false },
@@ -546,6 +590,9 @@ export const useEditorStore = create<EditorState>()(
           );
           const freeImages = state.freeImages.filter(
             (image) => image.x + image.width / 2 < activeBoundary,
+          );
+          const creativeFrames = state.creativeFrames.filter(
+            (frame) => frame.x + frame.width / 2 < activeBoundary,
           );
           const texts = state.texts.filter(
             (text) => text.x + text.width / 2 < activeBoundary,
@@ -583,6 +630,7 @@ export const useEditorStore = create<EditorState>()(
             backgroundGradients,
             layouts,
             freeImages,
+            creativeFrames,
             texts,
             gradients,
             slideNumberOverrides,
@@ -593,6 +641,9 @@ export const useEditorStore = create<EditorState>()(
             selectedFreeImageId: freeImages.some(
               (image) => image.id === state.selectedFreeImageId,
             ) ? state.selectedFreeImageId : null,
+            selectedFrameId: creativeFrames.some(
+              (frame) => frame.id === state.selectedFrameId,
+            ) ? state.selectedFrameId : null,
             selectedTextId: texts.some(
               (text) => text.id === state.selectedTextId,
             ) ? state.selectedTextId : null,
@@ -623,6 +674,12 @@ export const useEditorStore = create<EditorState>()(
             .map((image) => ({
               ...image,
               x: image.x >= (slideIndex + 1) * slideWidth ? image.x - slideWidth : image.x,
+            }));
+          const creativeFrames = state.creativeFrames
+            .filter((frame) => !isCenterOnSlide(frame.x, frame.width, slideIndex, slideWidth))
+            .map((frame) => ({
+              ...frame,
+              x: frame.x >= (slideIndex + 1) * slideWidth ? frame.x - slideWidth : frame.x,
             }));
           const texts = state.texts
             .filter((text) => !isCenterOnSlide(text.x, text.width, slideIndex, slideWidth))
@@ -678,6 +735,7 @@ export const useEditorStore = create<EditorState>()(
             backgroundGradients,
             layouts,
             freeImages,
+            creativeFrames,
             texts,
             gradients,
             slideNumberOverrides,
@@ -687,6 +745,7 @@ export const useEditorStore = create<EditorState>()(
             ),
             selectedCell: null,
             selectedFreeImageId: null,
+            selectedFrameId: null,
             selectedTextId: null,
             selectedGradientId: null,
           };
@@ -778,6 +837,21 @@ export const useEditorStore = create<EditorState>()(
                 .filter((image) => image.x >= start * slideWidth && image.x < end * slideWidth)
                 .map((image) => ({ ...image, id: crypto.randomUUID(), x: image.x + span * slideWidth })),
             ],
+            creativeFrames: [
+              ...state.creativeFrames.map((frame) => ({
+                ...frame,
+                x: frame.x >= insertAt * slideWidth ? frame.x + span * slideWidth : frame.x,
+              })),
+              ...state.creativeFrames
+                .filter((frame) => frame.x >= start * slideWidth && frame.x < end * slideWidth)
+                .map((frame) => ({
+                  ...frame,
+                  id: crypto.randomUUID(),
+                  x: frame.x + span * slideWidth,
+                  slots: { ...frame.slots },
+                  texts: { ...frame.texts },
+                })),
+            ],
             texts: [
               ...state.texts.map((text) => ({
                 ...text,
@@ -792,6 +866,7 @@ export const useEditorStore = create<EditorState>()(
             activeSlide: insertAt + slideIndex - start,
             selectedCell: null,
             selectedFreeImageId: null,
+            selectedFrameId: null,
             selectedTextId: null,
             selectedGradientId: null,
           };
@@ -864,6 +939,7 @@ export const useEditorStore = create<EditorState>()(
             backgroundGradients,
             layouts,
             freeImages: state.freeImages.map((image) => ({ ...image, x: mapX(image.x) })),
+            creativeFrames: state.creativeFrames.map((frame) => ({ ...frame, x: mapX(frame.x) })),
             texts: state.texts.map((text) => ({ ...text, x: mapX(text.x) })),
             gradients,
             slideNumberOverrides,
@@ -915,6 +991,7 @@ export const useEditorStore = create<EditorState>()(
             backgroundGradients: order.map((index) => state.backgroundGradients[index]),
             layouts,
             freeImages: state.freeImages.map((image) => ({ ...image, x: mapX(image.x) })),
+            creativeFrames: state.creativeFrames.map((frame) => ({ ...frame, x: mapX(frame.x) })),
             texts: state.texts.map((text) => ({ ...text, x: mapX(text.x) })),
             gradients,
             slideNumberOverrides: Object.fromEntries(
@@ -996,6 +1073,7 @@ export const useEditorStore = create<EditorState>()(
           selectedCell,
           selectedGradientId: selectedCell ? null : state.selectedGradientId,
           selectedFreeImageId: selectedCell ? null : state.selectedFreeImageId,
+          selectedFrameId: selectedCell ? null : state.selectedFrameId,
           selectedTextId: selectedCell ? null : state.selectedTextId,
         })),
       addCanvasGuide: (axis, position) =>
@@ -1047,9 +1125,9 @@ export const useEditorStore = create<EditorState>()(
           layouts[slideIndex] = {
             templateId,
             span: template.span,
-            gap: 14,
-            margin: 30,
-            radius: 18,
+            gap: 0,
+            margin: 0,
+            radius: 0,
             hideBorderGap: false,
             backgroundColor: template.backgroundColor,
             borderWidth: 0,
@@ -1073,6 +1151,7 @@ export const useEditorStore = create<EditorState>()(
             ) ? state.selectedGradientId : null,
             selectedCell: null,
             selectedFreeImageId: null,
+            selectedFrameId: null,
           };
         }),
       setLayoutSettings: (slideIndex, settings) =>
@@ -1240,6 +1319,7 @@ export const useEditorStore = create<EditorState>()(
         set((state) => ({
           freeImages: [...state.freeImages, { ...image, id }],
           selectedFreeImageId: id,
+          selectedFrameId: null,
           selectedTextId: null,
           selectedGradientId: null,
           selectedCell: null,
@@ -1260,6 +1340,7 @@ export const useEditorStore = create<EditorState>()(
           return {
             freeImages: [...state.freeImages, duplicate],
             selectedFreeImageId: duplicate.id,
+            selectedFrameId: null,
             selectedCell: null,
             selectedTextId: null,
             selectedGradientId: null,
@@ -1273,14 +1354,137 @@ export const useEditorStore = create<EditorState>()(
       setSelectedFreeImageId: (selectedFreeImageId) =>
         set((state) => ({
           selectedFreeImageId,
+          selectedFrameId: selectedFreeImageId ? null : state.selectedFrameId,
           selectedGradientId: selectedFreeImageId ? null : state.selectedGradientId,
           selectedCell: selectedFreeImageId ? null : state.selectedCell,
           selectedTextId: selectedFreeImageId ? null : state.selectedTextId,
+        })),
+      addCreativeFrame: (kind, slideIndex) => {
+        const id = crypto.randomUUID();
+        const def = getCreativeFrameDefinition(kind);
+        set((state) => {
+          const targetSlide = Math.max(0, Math.min(state.backgrounds.length - 1, slideIndex ?? state.activeSlide));
+          const { width: slideWidth, height: slideHeight } = CANVAS_FORMATS[state.format];
+          const maxW = slideWidth * 0.86;
+          const maxH = slideHeight * 0.84;
+          const fitScale = Math.min(1, maxW / def.defaultWidth, maxH / def.defaultHeight);
+          const width = Math.round(def.defaultWidth * fitScale);
+          const height = Math.round(def.defaultHeight * fitScale);
+          const offset = (state.creativeFrames.length % 4) * 18;
+          const frame: CreativeFrame = {
+            id,
+            kind,
+            x: Math.round(targetSlide * slideWidth + (slideWidth - width) / 2 + offset),
+            y: Math.round((slideHeight - height) / 2 + offset),
+            width,
+            height,
+            rotation: 0,
+            slots: getDefaultFrameSlots(kind),
+            texts: getDefaultFrameTexts(kind),
+          };
+          return {
+            creativeFrames: [...state.creativeFrames, frame],
+            selectedFrameId: id,
+            selectedCell: null,
+            selectedFreeImageId: null,
+            selectedTextId: null,
+            selectedGradientId: null,
+          };
+        });
+        return id;
+      },
+      updateCreativeFrame: (id, changes) =>
+        set((state) => ({
+          creativeFrames: state.creativeFrames.map((frame) =>
+            frame.id === id ? { ...frame, ...changes } : frame,
+          ),
+        })),
+      setCreativeFrameSlot: (id, slotId, imageId) =>
+        set((state) => ({
+          creativeFrames: state.creativeFrames.map((frame) =>
+            frame.id === id
+              ? { ...frame, slots: { ...frame.slots, [slotId]: imageId } }
+              : frame,
+          ),
+        })),
+      setCreativeFrameText: (id, key, value) =>
+        set((state) => ({
+          creativeFrames: state.creativeFrames.map((frame) =>
+            frame.id === id
+              ? { ...frame, texts: { ...frame.texts, [key]: value } }
+              : frame,
+          ),
+        })),
+      duplicateCreativeFrame: (id) =>
+        set((state) => {
+          const frame = state.creativeFrames.find((item) => item.id === id);
+          if (!frame) return state;
+          const duplicate: CreativeFrame = {
+            ...frame,
+            id: crypto.randomUUID(),
+            x: frame.x + 28,
+            y: frame.y + 28,
+            slots: { ...frame.slots },
+            texts: { ...frame.texts },
+          };
+          return {
+            creativeFrames: [...state.creativeFrames, duplicate],
+            selectedFrameId: duplicate.id,
+            selectedCell: null,
+            selectedFreeImageId: null,
+            selectedTextId: null,
+            selectedGradientId: null,
+          };
+        }),
+      deleteCreativeFrame: (id) =>
+        set((state) => ({
+          creativeFrames: state.creativeFrames.filter((frame) => frame.id !== id),
+          selectedFrameId: state.selectedFrameId === id ? null : state.selectedFrameId,
+        })),
+      setCreativeFrameLayerOrder: (id, order) =>
+        set((state) => {
+          const target = state.creativeFrames.find((frame) => frame.id === id);
+          if (!target) return state;
+          const rest = state.creativeFrames.filter((frame) => frame.id !== id);
+          return {
+            creativeFrames: order === 'front' ? [...rest, target] : [target, ...rest],
+          };
+        }),
+      moveCreativeFrameStep: (id, direction) =>
+        set((state) => {
+          const index = state.creativeFrames.findIndex((frame) => frame.id === id);
+          if (index < 0) return state;
+          const targetIndex = direction === 'forward' ? index + 1 : index - 1;
+          if (targetIndex < 0 || targetIndex >= state.creativeFrames.length) return state;
+          const next = [...state.creativeFrames];
+          const [moved] = next.splice(index, 1);
+          next.splice(targetIndex, 0, moved);
+          return { creativeFrames: next };
+        }),
+      reorderCreativeFrame: (fromId, toId) =>
+        set((state) => {
+          if (fromId === toId) return state;
+          const fromIndex = state.creativeFrames.findIndex((frame) => frame.id === fromId);
+          const toIndex = state.creativeFrames.findIndex((frame) => frame.id === toId);
+          if (fromIndex < 0 || toIndex < 0) return state;
+          const next = [...state.creativeFrames];
+          const [moved] = next.splice(fromIndex, 1);
+          next.splice(toIndex, 0, moved);
+          return { creativeFrames: next };
+        }),
+      setSelectedFrameId: (selectedFrameId) =>
+        set((state) => ({
+          selectedFrameId,
+          selectedGradientId: selectedFrameId ? null : state.selectedGradientId,
+          selectedCell: selectedFrameId ? null : state.selectedCell,
+          selectedFreeImageId: selectedFrameId ? null : state.selectedFreeImageId,
+          selectedTextId: selectedFrameId ? null : state.selectedTextId,
         })),
       clearSelection: () =>
         set({
           selectedCell: null,
           selectedFreeImageId: null,
+          selectedFrameId: null,
           selectedTextId: null,
           selectedGradientId: null,
         }),
@@ -1311,6 +1515,7 @@ export const useEditorStore = create<EditorState>()(
           selectedTextId: id,
           selectedCell: null,
           selectedFreeImageId: null,
+          selectedFrameId: null,
           selectedGradientId: null,
         }));
         return id;
@@ -1325,6 +1530,7 @@ export const useEditorStore = create<EditorState>()(
           selectedGradientId: selectedTextId ? null : state.selectedGradientId,
           selectedCell: selectedTextId ? null : state.selectedCell,
           selectedFreeImageId: selectedTextId ? null : state.selectedFreeImageId,
+          selectedFrameId: selectedTextId ? null : state.selectedFrameId,
         })),
       duplicateText: (id) =>
         set((state) => {
@@ -1336,6 +1542,7 @@ export const useEditorStore = create<EditorState>()(
             selectedTextId: duplicate.id,
             selectedCell: null,
             selectedFreeImageId: null,
+            selectedFrameId: null,
           };
         }),
       deleteText: (id) =>
@@ -1440,6 +1647,7 @@ export const useEditorStore = create<EditorState>()(
           selectedGradientId,
           selectedCell: selectedGradientId ? null : state.selectedCell,
           selectedFreeImageId: selectedGradientId ? null : state.selectedFreeImageId,
+          selectedFrameId: selectedGradientId ? null : state.selectedFrameId,
           selectedTextId: selectedGradientId ? null : state.selectedTextId,
         })),
       deleteGradient: (id) =>
@@ -1534,6 +1742,7 @@ export const useEditorStore = create<EditorState>()(
         return {
           ...currentState,
           ...persisted,
+          creativeFrames: persisted.creativeFrames ?? [],
           canvasGuides: persisted.canvasGuides ?? [],
           backgroundImages: Array.from(
             { length: persisted.backgrounds?.length ?? currentState.backgrounds.length },

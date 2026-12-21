@@ -32,6 +32,16 @@ interface TextLayerProps {
   onSnapGuidesChange: (guides: SnapGuide[]) => void;
 }
 
+const MIN_TEXT_FONT_SIZE = 16;
+const MAX_TEXT_FONT_SIZE = 220;
+const CORNER_ANCHORS = new Set(['top-left', 'top-right', 'bottom-left', 'bottom-right']);
+
+interface TextTransformSession {
+  anchor: string | null;
+  startFontSize: number;
+  startWidth: number;
+}
+
 interface TextNodeProps {
   element: TextElement;
   editing: boolean;
@@ -40,6 +50,9 @@ interface TextNodeProps {
   onUpdate: (id: string, changes: Partial<Omit<TextElement, 'id'>>) => void;
   onDrag: (id: string, node: Konva.Text) => void;
   onDragEnd: (id: string, node: Konva.Text) => void;
+  getActiveAnchor: () => string | null;
+  onTransformStart: (session: TextTransformSession) => void;
+  onTransformFinish: () => void;
   setNode: (id: string, node: Konva.Text | null) => void;
 }
 
@@ -51,8 +64,12 @@ function TextNodeView({
   onUpdate,
   onDrag,
   onDragEnd,
+  getActiveAnchor,
+  onTransformStart,
+  onTransformFinish,
   setNode,
 }: TextNodeProps) {
+  const transformSessionRef = useRef<TextTransformSession | null>(null);
   const setTextNode = useCallback(
     (node: Konva.Text | null) => setNode(element.id, node),
     [element.id, setNode],
@@ -127,10 +144,25 @@ function TextNodeView({
       }}
       onDragMove={(event) => onDrag(element.id, event.target as Konva.Text)}
       onDragEnd={(event) => onDragEnd(element.id, event.target as Konva.Text)}
+      onTransformStart={() => {
+        const session: TextTransformSession = {
+          anchor: getActiveAnchor(),
+          startFontSize: element.fontSize,
+          startWidth: element.width,
+        };
+        transformSessionRef.current = session;
+        onTransformStart(session);
+      }}
       onTransform={(event) => {
-        // Convert the stretch into a real width while dragging, so the text keeps its
-        // size and simply re-wraps onto more or fewer lines.
         const node = event.target as Konva.Text;
+        const anchor = transformSessionRef.current?.anchor ?? getActiveAnchor();
+        if (anchor && CORNER_ANCHORS.has(anchor)) {
+          // Keep uniform scaleX/scaleY during corner drag for smooth, anchor-locked resizing;
+          // baked cleanly into fontSize + width on transformEnd.
+          return;
+        }
+        // Side handle resize: convert the horizontal stretch into a real width while dragging,
+        // so the text keeps its font size and simply re-wraps onto more or fewer lines.
         node.setAttrs({
           width: Math.max(80, node.width() * node.scaleX()),
           scaleX: 1,
@@ -139,6 +171,36 @@ function TextNodeView({
       }}
       onTransformEnd={(event) => {
         const node = event.target as Konva.Text;
+        const session = transformSessionRef.current;
+        const anchor = session?.anchor ?? getActiveAnchor();
+        transformSessionRef.current = null;
+        onTransformFinish();
+
+        if (anchor && CORNER_ANCHORS.has(anchor)) {
+          const startFontSize = session?.startFontSize ?? element.fontSize;
+          const startWidth = session?.startWidth ?? element.width;
+          const rawScale = Math.max(Math.abs(node.scaleX()), Math.abs(node.scaleY()));
+          const nextFontSize = Math.round(
+            Math.max(MIN_TEXT_FONT_SIZE, Math.min(MAX_TEXT_FONT_SIZE, startFontSize * rawScale)),
+          );
+          const effectiveRatio = nextFontSize / Math.max(1, startFontSize);
+          const nextWidth = Math.max(80, Math.round(startWidth * effectiveRatio));
+          node.setAttrs({
+            scaleX: 1,
+            scaleY: 1,
+            fontSize: nextFontSize,
+            width: nextWidth,
+          });
+          onUpdate(element.id, {
+            x: node.x(),
+            y: node.y(),
+            width: nextWidth,
+            fontSize: nextFontSize,
+            rotation: node.rotation(),
+          });
+          return;
+        }
+
         const width = Math.max(80, node.width() * node.scaleX());
         node.scaleX(1);
         node.scaleY(1);
@@ -175,14 +237,16 @@ export function TextLayer({
 }: TextLayerProps) {
   const transformerRef = useRef<Konva.Transformer>(null);
   const textNodes = useRef(new Map<string, Konva.Text>());
+  const activeTransformRef = useRef<TextTransformSession | null>(null);
 
   useEffect(() => {
     const node = selectedId && selectedId !== editingId
       ? textNodes.current.get(selectedId)
       : undefined;
     transformerRef.current?.nodes(node ? [node] : []);
+    transformerRef.current?.forceUpdate();
     transformerRef.current?.getLayer()?.batchDraw();
-  }, [editingId, selectedId]);
+  }, [editingId, selectedId, elements]);
 
   const setNode = useCallback((id: string, node: Konva.Text | null) => {
     if (node) textNodes.current.set(id, node);
@@ -260,14 +324,21 @@ export function TextLayer({
             onUpdate(id, { x: node.x(), y: node.y() });
             onSnapGuidesChange([]);
           }}
+          getActiveAnchor={() => transformerRef.current?.getActiveAnchor() ?? null}
+          onTransformStart={(session) => {
+            activeTransformRef.current = session;
+          }}
+          onTransformFinish={() => {
+            activeTransformRef.current = null;
+          }}
           setNode={setNode}
         />
       ))}
       <Transformer
         id="text-transformer"
         ref={transformerRef}
-        enabledAnchors={['middle-left', 'middle-right']}
-        keepRatio={false}
+        enabledAnchors={['top-left', 'top-right', 'bottom-left', 'bottom-right', 'middle-left', 'middle-right']}
+        keepRatio
         flipEnabled={false}
         anchorSize={11}
         anchorCornerRadius={6}
@@ -277,7 +348,22 @@ export function TextLayer({
         borderStroke="#5bbbd1"
         anchorStroke="#5bbbd1"
         anchorFill="#ffffff"
-        boundBoxFunc={(oldBox, nextBox) => nextBox.width < 80 * scale ? oldBox : nextBox}
+        boundBoxFunc={(oldBox, nextBox) => {
+          if (nextBox.width < 80 * scale) return oldBox;
+          const anchor = activeTransformRef.current?.anchor ?? transformerRef.current?.getActiveAnchor();
+          if (anchor && CORNER_ANCHORS.has(anchor)) {
+            if (nextBox.height < MIN_TEXT_FONT_SIZE * scale) return oldBox;
+            const session = activeTransformRef.current;
+            if (session && session.startWidth > 0) {
+              const ratio = nextBox.width / (session.startWidth * scale);
+              const projectedFontSize = session.startFontSize * ratio;
+              if (projectedFontSize < MIN_TEXT_FONT_SIZE || projectedFontSize > MAX_TEXT_FONT_SIZE) {
+                return oldBox;
+              }
+            }
+          }
+          return nextBox;
+        }}
       />
     </Group>
   );

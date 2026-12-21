@@ -15,6 +15,7 @@ import {
   type TextPreset,
 } from '../store/editorStore';
 import { FreeImageLayer } from './FreeImageLayer';
+import { CreativeFrameLayer, findFrameSlotAtPoint } from './CreativeFrameLayer';
 import { GradientLayer } from './GradientLayer';
 import { SlideNumberLayer } from './SlideNumberLayer';
 import { TextLayer, type TextEditGeometry } from './TextLayer';
@@ -46,6 +47,11 @@ interface SlideStripProps {
   onPlaceText: (preset: TextPreset, point: CanvasPoint) => void;
   onTextSelect: (id: string) => void;
   onGradientSelect: (id: string | null) => void;
+  framesInteractive: boolean;
+  onFrameSelect: (id: string) => void;
+  onFrameSlotClick: (frameId: string, slotId: string) => void;
+  onDropPhotoToFrameSlot: (photoId: string, frameId: string, slotId: string) => void;
+  onDropFilesToFrameSlot: (files: File[], frameId: string, slotId: string) => void;
   textEditSession: { id: string; geometry: TextEditGeometry } | null;
   onTextEditStart: (id: string, geometry: TextEditGeometry) => void;
   onTextEditFinish: () => void;
@@ -553,6 +559,11 @@ export function SlideStrip({
   onPlaceText,
   onTextSelect,
   onGradientSelect,
+  framesInteractive,
+  onFrameSelect,
+  onFrameSlotClick,
+  onDropPhotoToFrameSlot,
+  onDropFilesToFrameSlot,
   textEditSession,
   onTextEditStart,
   onTextEditFinish,
@@ -581,6 +592,7 @@ export function SlideStrip({
     backgroundGradients,
     layouts,
     freeImages,
+    creativeFrames,
     texts,
     gradients,
     selectedGradientId,
@@ -590,11 +602,13 @@ export function SlideStrip({
     freeImageMode,
     selectedCell,
     selectedFreeImageId,
+    selectedFrameId,
     selectedTextId,
     activeSlide,
     setActiveSlide,
     setSelectedCell,
     setSelectedFreeImageId,
+    updateCreativeFrame,
     updateGradient,
     clearSelection,
     updateCellCrop,
@@ -849,15 +863,28 @@ export function SlideStrip({
         event.preventDefault();
         const point = handleFreeDrop(event);
         if (!point) return;
-        const target = freeImageMode ? null : findCellAtPoint(point.x, point.y);
         const photoId = event.dataTransfer.getData(PHOTO_DRAG_TYPE);
+        const files = Array.from(event.dataTransfer.files).filter((file) =>
+          file.type.startsWith('image/'),
+        );
+        if (framesInteractive && creativeFrames.length > 0) {
+          const frameHit = findFrameSlotAtPoint(creativeFrames, point);
+          if (frameHit) {
+            if (photoId) {
+              onDropPhotoToFrameSlot(photoId, frameHit.frameId, frameHit.slotId);
+              return;
+            }
+            if (files.length > 0) {
+              onDropFilesToFrameSlot(files, frameHit.frameId, frameHit.slotId);
+              return;
+            }
+          }
+        }
+        const target = freeImageMode ? null : findCellAtPoint(point.x, point.y);
         if (photoId) {
           onDropPhoto(photoId, target, point);
           return;
         }
-        const files = Array.from(event.dataTransfer.files).filter((file) =>
-          file.type.startsWith('image/'),
-        );
         if (files.length > 0) onDropFiles(files, target, point);
       }}
     >
@@ -984,6 +1011,34 @@ export function SlideStrip({
                     }
                   }}
                   onUpdate={updateFreeImage}
+                  onSnapGuidesChange={setSnapGuides}
+                />
+                <CreativeFrameLayer
+                  frames={creativeFrames}
+                  photosById={photosById}
+                  selectedFrameId={selectedFrameId}
+                  interactive={framesInteractive}
+                  scale={scale}
+                  snapEnabled={snapEnabled}
+                  manualGuides={canvasGuides}
+                  texts={texts}
+                  freeImages={freeImages}
+                  layouts={layouts}
+                  slideCount={slideCount}
+                  slideWidth={slideWidth}
+                  slideHeight={slideHeight}
+                  onSelect={(id) => {
+                    const frame = creativeFrames.find((candidate) => candidate.id === id);
+                    onFrameSelect(id);
+                    if (frame) {
+                      activateSlide(Math.min(
+                        slideCount - 1,
+                        Math.max(0, Math.floor((frame.x + frame.width / 2) / slideWidth)),
+                      ));
+                    }
+                  }}
+                  onSlotClick={onFrameSlotClick}
+                  onUpdate={updateCreativeFrame}
                   onSnapGuidesChange={setSnapGuides}
                 />
                 <GradientLayer

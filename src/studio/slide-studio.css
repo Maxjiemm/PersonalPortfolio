@@ -2367,6 +2367,10 @@
   background: rgba(26, 26, 29, 0.92);
 }
 
+.slide-studio-root .instagram-edge-arrow svg {
+  pointer-events: none;
+}
+
 .slide-studio-root .instagram-edge-arrow.is-prev {
   left: 8px;
 }
@@ -2734,4 +2738,445 @@
   .slide-studio-root .shortcut-list dd {
     text-align: left;
   }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Personal Mode — Creative SCRL Frames Panel                         */
+/* ------------------------------------------------------------------ */
+
+.slide-studio-root .frames-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.slide-studio-root .frame-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.slide-studio-root .frame-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.12s ease;
+}
+
+.slide-studio-root .frame-card:hover {
+  border-color: var(--text);
+  background: var(--raised);
+  transform: translateY(-1px);
+}
+
+.slide-studio-root .frame-card-thumb {
+  width: 58px;
+  height: 58px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--preview-bg);
+}
+
+.slide-studio-root .frame-mini-svg {
+  width: 52px;
+  height: 52px;
+  display: block;
+}
+
+.slide-studio-root .frame-card-name {
+  font-size: 11px;
+  font-weight: 500;
+  text-align: center;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.slide-studio-root .frame-inspector {
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--panel-2);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.slide-studio-root .frame-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.slide-studio-root .frame-text-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.slide-studio-root .text-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+  transition: border-color 0.14s ease;
+}
+
+.slide-studio-root .text-input:focus {
+  border-color: var(--focus);
+}
+
+.slide-studio-root .frame-slots-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.slide-studio-root .frame-slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 196px;
+  overflow-y: auto;
+}
+
+.slide-studio-root .frame-slot-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.slide-studio-root .frame-slot-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 5px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.slide-studio-root .frame-slot-pick:hover {
+  border-color: var(--line-strong);
+  background: var(--raised);
+}
+
+.slide-studio-root .frame-slot-thumb {
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  object-fit: cover;
+  flex: none;
+}
+
+.slide-studio-root .frame-slot-empty {
+  width: 24px;
+  height: 24px;
+  border-radius: 4px;
+  background: var(--raised);
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.slide-studio-root .frame-slot-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slide-studio-root .frame-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.slide-studio-root .frame-actions-row .btn {
+  flex: 1;
+  justify-content: center;
+  padding: 0 8px;
+  height: 30px;
+  font-size: 12px;
+}
+
+.slide-studio-root .btn-xs {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  gap: 4px;
+}
+
+.slide-studio-root .btn-danger-quiet:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.slide-studio-root .frame-layer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.slide-studio-root .frame-layer-item {
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.slide-studio-root .frame-layer-item:hover {
+  background: var(--raised);
+}
+
+.slide-studio-root .frame-layer-item.is-active {
+  border-color: var(--text);
+  background: var(--raised);
+  font-weight: 600;
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Bottom-Bar Frame Layers Popover (SCRL-inspired)                    */
+/* ------------------------------------------------------------------ */
+
+.slide-studio-root .layers-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.slide-studio-root .layers-trigger-btn {
+  position: relative;
+}
+
+.slide-studio-root .layers-trigger-btn.is-active {
+  background: var(--raised-hover);
+  color: var(--text);
+}
+
+.slide-studio-root .layers-count-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--text);
+  color: var(--text-inverse);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.slide-studio-root .layers-popover {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  right: 0;
+  z-index: 40;
+  width: min(360px, calc(100vw - 24px));
+  max-height: min(440px, 60vh);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+}
+
+.slide-studio-root .layers-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slide-studio-root .layers-popover-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.slide-studio-root .layers-popover-title h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.slide-studio-root .layers-popover-title .muted {
+  font-size: 11px;
+}
+
+.slide-studio-root .layers-empty {
+  margin: 4px 0 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.slide-studio-root .layers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.slide-studio-root .layer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--panel-2);
+  transition: border-color 0.14s ease, background-color 0.14s ease, opacity 0.14s ease;
+}
+
+.slide-studio-root .layer-row:hover {
+  border-color: var(--line-strong);
+}
+
+.slide-studio-root .layer-row.is-active {
+  border-color: var(--text);
+  background: var(--raised);
+}
+
+.slide-studio-root .layer-row.is-dragging {
+  opacity: 0.45;
+}
+
+.slide-studio-root .layer-row.is-drag-over {
+  border-color: #5bbbd1;
+  box-shadow: 0 -2px 0 0 #5bbbd1;
+}
+
+.slide-studio-root .layer-row-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: none;
+}
+
+.slide-studio-root .icon-btn-xs {
+  width: 22px;
+  height: 20px;
+  border-radius: 5px;
+}
+
+.slide-studio-root .layer-row-card {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.slide-studio-root .layer-row-preview {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--preview-bg);
+  overflow: hidden;
+}
+
+.slide-studio-root .layer-row-preview .frame-mini-svg {
+  width: 34px;
+  height: 34px;
+}
+
+.slide-studio-root .layer-row-photo {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.slide-studio-root .layer-row-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.slide-studio-root .layer-row-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slide-studio-root .layer-row-sub {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slide-studio-root .layer-row-tail {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.slide-studio-root .layer-delete-btn:hover {
+  color: var(--danger);
+}
+
+.slide-studio-root .layer-drag-handle {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 30px;
+  color: var(--muted);
+  cursor: grab;
+}
+
+.slide-studio-root .layer-row:active .layer-drag-handle {
+  cursor: grabbing;
 }
