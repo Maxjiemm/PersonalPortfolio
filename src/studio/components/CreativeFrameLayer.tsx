@@ -53,7 +53,7 @@ export function getFrameSlotRects(frame: CreativeFrame): FrameSlotRect[] {
     case 'captcha': {
       const pad = 14;
       const gap = 8;
-      const top = 166;
+      const top = 152;
       const size = (500 - pad * 2 - gap * 2) / 3;
       raw = Array.from({ length: 9 }, (_, i) => {
         const col = i % 3;
@@ -584,7 +584,7 @@ function CreativeFrameNode({
       case 'captcha': {
         const pad = 14;
         const gap = 8;
-        const top = 166;
+        const top = 152;
         const size = (500 - pad * 2 - gap * 2) / 3;
         return (
           <Group>
@@ -598,10 +598,10 @@ function CreativeFrameNode({
               shadowBlur={22}
               shadowOffsetY={8}
             />
-            <Rect x={pad} y={pad} width={500 - pad * 2} height={138} fill="#1a73e8" />
+            <Rect x={pad} y={pad} width={500 - pad * 2} height={128} fill="#1a73e8" />
             <Text
               x={pad + 22}
-              y={pad + 22}
+              y={pad + 18}
               width={500 - pad * 2 - 44}
               text={txt('promptPrefix', 'Select all images with')}
               fontFamily="IBM Plex Sans"
@@ -611,7 +611,7 @@ function CreativeFrameNode({
             />
             <Text
               x={pad + 22}
-              y={pad + 54}
+              y={pad + 48}
               width={500 - pad * 2 - 44}
               text={txt('promptSubject', 'good memories')}
               fontFamily="IBM Plex Sans"
@@ -638,21 +638,23 @@ function CreativeFrameNode({
                 />
               );
             })}
-            <Line points={[0, 628, 500, 628]} stroke="#e5e5ea" strokeWidth={1.5} listening={false} />
+            <Line points={[0, 636, 500, 636]} stroke="#e5e5ea" strokeWidth={1.5} listening={false} />
             <Text
               x={20}
-              y={652}
-              width={290}
+              y={636}
+              width={310}
+              height={64}
               text={txt('footerBrand', 'max_with_a_camera')}
               fontFamily="IBM Plex Sans"
               fontSize={16}
               fill="#9e9ea6"
+              verticalAlign="middle"
               listening={false}
             />
-            <Rect x={346} y={642} width={136} height={44} cornerRadius={4} fill="#1a73e8" listening={false} />
+            <Rect x={346} y={646} width={136} height={44} cornerRadius={4} fill="#1a73e8" listening={false} />
             <Text
               x={346}
-              y={642}
+              y={646}
               width={136}
               height={44}
               text={txt('buttonLabel', 'NEXT')}
