@@ -312,6 +312,8 @@ function SlideStudioApp() {
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const [layersMenuOpen, setLayersMenuOpen] = useState(false);
   const layersMenuRef = useRef<HTMLDivElement>(null);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const mobileMoreRef = useRef<HTMLDivElement>(null);
   const [cropTarget, setCropTarget] = useState<CellSelection | null>(null);
   const [swapMode, setSwapMode] = useState(false);
   const [pendingTextPreset, setPendingTextPreset] = useState<TextPreset | null>(null);
@@ -518,6 +520,24 @@ function SlideStudioApp() {
       document.removeEventListener('keydown', closeOnEscape);
     };
   }, [layersMenuOpen]);
+
+  useEffect(() => {
+    if (!mobileMoreOpen) return undefined;
+    const close = (event: PointerEvent) => {
+      if (mobileMoreRef.current && !mobileMoreRef.current.contains(event.target as Node)) {
+        setMobileMoreOpen(false);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileMoreOpen(false);
+    };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [mobileMoreOpen]);
 
   useEffect(() => {
     if (!cropTarget && !swapMode) return undefined;
@@ -1610,7 +1630,7 @@ function SlideStudioApp() {
           ><HelpCircle size={17} /></button>
           <button
             type="button"
-            className="theme-toggle-pill"
+            className="theme-toggle-pill hide-on-phone"
             onClick={toggleTheme}
             aria-label={theme === 'dark' ? 'Switch to Light Editorial mode' : 'Switch to Dark Studio mode'}
             title={theme === 'dark' ? 'Switch to Light Editorial' : 'Switch to Dark Studio'}
@@ -1627,6 +1647,113 @@ function SlideStudioApp() {
               </>
             )}
           </button>
+          <div className="menu-wrap show-on-phone" ref={mobileMoreRef}>
+            <button
+              type="button"
+              className={`icon-btn${mobileMoreOpen ? ' is-active' : ''}`}
+              aria-label="More studio options"
+              aria-expanded={mobileMoreOpen}
+              aria-haspopup="menu"
+              title="More options"
+              onClick={() => setMobileMoreOpen((open) => !open)}
+            >
+              <MoreHorizontal size={18} />
+            </button>
+            {mobileMoreOpen && (
+              <div className="popover mobile-more-popover" role="menu" aria-label="Studio options">
+                <div className="mobile-more-section">
+                  <span className="mobile-more-label">Mode</span>
+                  <div className="segmented mobile-more-segmented" role="group" aria-label="Studio workspace mode">
+                    <button
+                      type="button"
+                      className={isPersonalMode ? 'is-active' : ''}
+                      aria-pressed={isPersonalMode}
+                      onClick={() => updateStudioMode('personal')}
+                    >Personal</button>
+                    <button
+                      type="button"
+                      className={!isPersonalMode ? 'is-active' : ''}
+                      aria-pressed={!isPersonalMode}
+                      onClick={() => updateStudioMode('professional')}
+                    >Professional</button>
+                  </div>
+                </div>
+                <div className="mobile-more-divider" />
+                <button
+                  type="button"
+                  className="mobile-more-row"
+                  onClick={() => {
+                    toggleTheme();
+                    setMobileMoreOpen(false);
+                  }}
+                >
+                  {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+                  <span>{theme === 'dark' ? 'Switch to Light Editorial' : 'Switch to Dark Studio'}</span>
+                </button>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={safeZonesVisible}
+                    onChange={(event) => setSafeZonesVisible(event.target.checked)}
+                  />
+                  <span>Profile safe zones</span>
+                </label>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={snapEnabled}
+                    onChange={(event) => {
+                      const enabled = event.target.checked;
+                      setSnapEnabled(enabled);
+                      localStorage.setItem('slide-studio-snap-enabled', String(enabled));
+                    }}
+                  />
+                  <span>Snap to guides</span>
+                </label>
+                <div className="popover-actions" role="group" aria-label="Slide order and guides">
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={layoutStart <= 0}
+                    onClick={() => handleMoveSlideGroup('left')}
+                  >
+                    <ChevronLeft size={14} /> Move slide left
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    disabled={layoutStart + layoutSpan >= slideCount}
+                    onClick={() => handleMoveSlideGroup('right')}
+                  >
+                    <ChevronRight size={14} /> Move slide right
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() => addCanvasGuide('vertical', (activeSlide + 0.5) * slideWidth)}
+                  >
+                    <Ruler size={14} /> Vertical guide
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() => addCanvasGuide('horizontal', slideHeight / 2)}
+                  >
+                    <Ruler size={14} /> Horizontal guide
+                  </button>
+                  {canvasGuides.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={clearCanvasGuides}
+                    >
+                      Clear guides
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             className="btn btn-primary"
@@ -2175,7 +2302,7 @@ function SlideStudioApp() {
                 </>
               )}
 
-              <div className="menu-wrap" ref={viewMenuRef}>
+              <div className="menu-wrap hide-on-phone" ref={viewMenuRef}>
                 <button
                   type="button"
                   className={`btn btn-ghost${viewMenuOpen ? ' is-active' : ''}`}
@@ -2242,11 +2369,11 @@ function SlideStudioApp() {
                 )}
               </div>
 
-              <button type="button" className="btn btn-ghost" onClick={() => void openInstagramPreview()}>
+              <button type="button" className="btn btn-ghost preview-toolbar-btn" onClick={() => void openInstagramPreview()}>
                 <Smartphone size={15} /> <span>Preview</span>
               </button>
 
-              <div className="segmented studio-mode-toggle" role="group" aria-label="Studio workspace mode">
+              <div className="segmented studio-mode-toggle hide-on-phone" role="group" aria-label="Studio workspace mode">
                 <button
                   type="button"
                   className={isPersonalMode ? 'is-active' : ''}
@@ -2417,7 +2544,7 @@ function SlideStudioApp() {
             <div className="slide-actions" role="group" aria-label="Slide actions">
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn hide-on-narrow-phone"
                 aria-label="Move selected slide left"
                 title="Move left (moves the whole seamless group)"
                 onClick={() => handleMoveSlideGroup('left')}
@@ -2427,7 +2554,7 @@ function SlideStudioApp() {
               </button>
               <button
                 type="button"
-                className="icon-btn"
+                className="icon-btn hide-on-narrow-phone"
                 aria-label="Move selected slide right"
                 title="Move right (moves the whole seamless group)"
                 onClick={() => handleMoveSlideGroup('right')}
