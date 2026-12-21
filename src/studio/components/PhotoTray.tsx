@@ -1,4 +1,5 @@
-import { ImagePlus, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { Check, ImagePlus, Trash2 } from 'lucide-react';
 import { isSupportedImageFile } from '../utils/photoStorage';
 
 export interface PhotoAsset {
@@ -13,6 +14,7 @@ export interface PhotoAsset {
 
 interface PhotoTrayProps {
   photos: PhotoAsset[];
+  usedPhotoIds: Set<string>;
   selectedPhotoId: string | null;
   onAddPhotos: () => void;
   onClear: () => void;
@@ -21,15 +23,38 @@ interface PhotoTrayProps {
 }
 
 const PHOTO_DRAG_TYPE = 'application/x-slide-studio-photo';
+const HIDE_USED_STORAGE_KEY = 'slide-studio-hide-used-photos';
 
 export function PhotoTray({
   photos,
+  usedPhotoIds,
   selectedPhotoId,
   onAddPhotos,
   onClear,
   onSelectPhoto,
   onDropFiles,
 }: PhotoTrayProps) {
+  const [hideUsed, setHideUsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(HIDE_USED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const usedCount = photos.reduce((count, photo) => count + (usedPhotoIds.has(photo.id) ? 1 : 0), 0);
+  const visiblePhotos = hideUsed
+    ? photos.filter((photo) => !usedPhotoIds.has(photo.id))
+    : photos;
+
+  const toggleHideUsed = (checked: boolean) => {
+    setHideUsed(checked);
+    try {
+      localStorage.setItem(HIDE_USED_STORAGE_KEY, String(checked));
+    } catch {
+      // ignore storage errors
+    }
+  };
   return (
     <section
       className="photo-tray"
@@ -49,7 +74,11 @@ export function PhotoTray({
       <div className="tray-heading">
         <div>
           <span className="control-label">Photo tray</span>
-          <span className="tray-count">{photos.length} {photos.length === 1 ? 'image' : 'images'}</span>
+          <span className="tray-count">
+            {hideUsed && usedCount > 0
+              ? `${visiblePhotos.length} of ${photos.length} unused`
+              : `${photos.length} ${photos.length === 1 ? 'image' : 'images'}`}
+          </span>
         </div>
         <div className="tray-actions">
           <button
@@ -67,34 +96,67 @@ export function PhotoTray({
           </button>
         </div>
       </div>
-      <div className={`tray-content${photos.length === 0 ? ' is-empty' : ''}`}>
+      {photos.length > 0 && (
+        <div className="tray-filter-row">
+          <label className="switch">
+            <input
+              type="checkbox"
+              checked={hideUsed}
+              onChange={(event) => toggleHideUsed(event.target.checked)}
+            />
+            <span className="toggle-track"><span /></span>
+            <span>Hide used photos</span>
+          </label>
+          <span className="tray-used-count">{usedCount} used</span>
+        </div>
+      )}
+      <div className={`tray-content${visiblePhotos.length === 0 ? ' is-empty' : ''}`}>
         {photos.length === 0 ? (
           <div className="tray-empty">
             <ImagePlus size={17} />
             <span>Drop images here, paste with Ctrl+V, or browse to add them.</span>
           </div>
+        ) : visiblePhotos.length === 0 ? (
+          <div className="tray-empty tray-all-used">
+            <span>All {photos.length} {photos.length === 1 ? 'photo is' : 'photos are'} already on the canvas.</span>
+            <button
+              type="button"
+              className="btn btn-quiet btn-xs"
+              onClick={() => toggleHideUsed(false)}
+            >
+              Show used photos
+            </button>
+          </div>
         ) : (
           <div className="photo-list">
-            {photos.map((photo) => (
-              <button
-                type="button"
-                key={photo.id}
-                className={`photo-tile${selectedPhotoId === photo.id ? ' is-selected' : ''}`}
-                title={`${photo.name} · ${photo.width} × ${photo.height}`}
-                aria-label={`Select ${photo.name}`}
-                aria-pressed={selectedPhotoId === photo.id}
-                draggable
-                onClick={() => onSelectPhoto(photo)}
-                onDragStart={(event) => {
-                  event.dataTransfer.effectAllowed = 'copy';
-                  event.dataTransfer.setData(PHOTO_DRAG_TYPE, photo.id);
-                  event.dataTransfer.setData('text/plain', photo.id);
-                }}
-              >
-                <img src={photo.thumbnailUrl} alt="" draggable={false} />
-                <span>{photo.name}</span>
-              </button>
-            ))}
+            {visiblePhotos.map((photo) => {
+              const isUsed = usedPhotoIds.has(photo.id);
+              return (
+                <button
+                  type="button"
+                  key={photo.id}
+                  className={`photo-tile${selectedPhotoId === photo.id ? ' is-selected' : ''}${isUsed ? ' is-used' : ''}`}
+                  title={`${photo.name} · ${photo.width} × ${photo.height}${isUsed ? ' · On canvas' : ''}`}
+                  aria-label={`Select ${photo.name}${isUsed ? ' (used on canvas)' : ''}`}
+                  aria-pressed={selectedPhotoId === photo.id}
+                  draggable
+                  onClick={() => onSelectPhoto(photo)}
+                  onDragStart={(event) => {
+                    event.dataTransfer.effectAllowed = 'copy';
+                    event.dataTransfer.setData(PHOTO_DRAG_TYPE, photo.id);
+                    event.dataTransfer.setData('text/plain', photo.id);
+                  }}
+                >
+                  <img src={photo.thumbnailUrl} alt="" draggable={false} />
+                  {isUsed && (
+                    <span className="photo-used-badge" aria-hidden="true" title="Used on canvas">
+                      <Check size={10} strokeWidth={3} />
+                    </span>
+                  )}
+                  <span>{photo.name}</span>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

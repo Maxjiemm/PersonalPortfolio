@@ -2151,6 +2151,16 @@ function SlideStudioApp() {
               {tool === 'photos' && (
                 <PhotoTray
                   photos={photos}
+                  usedPhotoIds={new Set([
+                    ...backgroundImages.filter((id): id is string => Boolean(id)),
+                    ...Object.values(layouts).flatMap((item) =>
+                      item.cells.flatMap((cell) => cell.imageId ? [cell.imageId] : []),
+                    ),
+                    ...freeImages.map((image) => image.imageId),
+                    ...creativeFrames.flatMap((frame) =>
+                      Object.values(frame.slots).filter((id): id is string => Boolean(id)),
+                    ),
+                  ])}
                   selectedPhotoId={selectedPhotoId}
                   onAddPhotos={() => openPhotoPicker()}
                   onClear={() => void clearPhotoTray()}

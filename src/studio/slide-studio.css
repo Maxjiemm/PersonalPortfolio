@@ -3329,3 +3329,50 @@
 .slide-studio-root .layer-row:active .layer-drag-handle {
   cursor: grabbing;
 }
+
+
+/* ------------------------------------------------------------------ */
+/* Photo Tray — Hide Used Photos Toggle & Badge                       */
+/* ------------------------------------------------------------------ */
+
+.slide-studio-root .tray-filter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+}
+
+.slide-studio-root .tray-used-count {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.slide-studio-root .tray-all-used {
+  flex-direction: column;
+  gap: 8px;
+  text-align: center;
+}
+
+.slide-studio-root .photo-tile {
+  position: relative;
+}
+
+.slide-studio-root .photo-used-badge {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: rgba(24, 23, 21, 0.82);
+  color: #ffffff;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);
+  pointer-events: none;
+}
