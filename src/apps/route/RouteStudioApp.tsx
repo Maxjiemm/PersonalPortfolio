@@ -1518,25 +1518,12 @@ export default function RouteStudioApp() {
         >
           {/* Canvas frame */}
           <div className="flex w-full flex-1 items-center justify-center overflow-hidden">
-            <div
-              className="relative overflow-hidden rounded-xl border border-[#DCD5CA] bg-[#181715] shadow-lg dark:border-[#26262A]"
-              style={{
-                aspectRatio: formatSpec.ratioCss,
-                maxHeight: 'calc(100vh - 13.5rem)',
-                maxWidth: '100%',
-                width:
-                  config.format === '16:9'
-                    ? 'min(100%, 880px)'
-                    : config.format === '1:1'
-                      ? 'min(100%, 620px)'
-                      : config.format === '4:5'
-                        ? 'min(100%, 520px)'
-                        : 'min(100%, 380px)',
-              }}
-            >
+            <div className="relative w-fit max-w-full overflow-hidden rounded-xl border border-[#DCD5CA] bg-[#181715] shadow-lg dark:border-[#26262A]">
               <canvas
                 ref={canvasRef}
-                className="block h-full w-full"
+                width={formatSpec.width}
+                height={formatSpec.height}
+                className="block h-auto w-auto max-h-[calc(100dvh-13.5rem)] max-w-full"
               />
 
               {activePoints.length < 2 && (
