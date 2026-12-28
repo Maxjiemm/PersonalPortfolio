@@ -1,9 +1,10 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect, useRef } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { ToastProvider } from './components/Toast';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
+import { recordSiteVisit } from './lib/api';
 import { PortfolioPage } from './pages/PortfolioPage';
 import { AboutPage } from './pages/AboutPage';
 import { GalleriesDirectoryPage } from './pages/GalleriesDirectoryPage';
@@ -14,6 +15,23 @@ import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { SharedEventPage } from './pages/SharedEventPage';
 
 const SlideStudioPage = lazy(() => import('./studio/SlideStudioApp'));
+
+function SiteVisitTracker() {
+  const location = useLocation();
+  const lastTrackedRef = useRef<{ path: string; at: number } | null>(null);
+
+  useEffect(() => {
+    const path = location.pathname;
+    if (path === '/admin' || path.startsWith('/admin/')) return;
+    const now = Date.now();
+    const prev = lastTrackedRef.current;
+    if (prev && prev.path === path && now - prev.at < 1500) return;
+    lastTrackedRef.current = { path, at: now };
+    recordSiteVisit(path);
+  }, [location.pathname]);
+
+  return null;
+}
 
 function AppShell() {
   const location = useLocation();
@@ -63,6 +81,7 @@ export default function App() {
     <ThemeProvider>
       <ToastProvider>
         <BrowserRouter>
+          <SiteVisitTracker />
           <AppShell />
         </BrowserRouter>
       </ToastProvider>

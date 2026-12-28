@@ -44,6 +44,7 @@ import {
 } from '../components/admin/BatchPhotoQueue';
 import { BatteryDischargeHistoryChart } from '../components/admin/BatteryDischargeHistoryChart';
 import { GalleryAnalyticsView } from '../components/admin/GalleryAnalyticsView';
+import { SiteAnalyticsView } from '../components/admin/SiteAnalyticsView';
 import { NasDriveManager } from '../components/admin/NasDriveManager';
 import { PortfolioManager } from '../components/admin/PortfolioManager';
 import { StudioAdminNasBadge } from '../components/admin/StudioAdminNasBadge';
@@ -71,6 +72,7 @@ export function AdminDashboardPage() {
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [section, setSection] = useState<AdminSection>('galleries');
+  const [analyticsTab, setAnalyticsTab] = useState<'site' | 'galleries'>('site');
   const [analyticsGalleryId, setAnalyticsGalleryId] = useState<string>('all');
   const [gallerySearch, setGallerySearch] = useState('');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
@@ -543,7 +545,7 @@ export function AdminDashboardPage() {
               }`}
             >
               <LineChartIcon className="h-3.5 w-3.5" />
-              <span>Gallery Views</span>
+              <span>Analytics</span>
             </button>
 
             <button
@@ -684,6 +686,7 @@ export function AdminDashboardPage() {
                   onDeleted={() => loadOverview(null)}
                   onOpenAnalytics={(galleryId) => {
                     setAnalyticsGalleryId(galleryId);
+                    setAnalyticsTab('galleries');
                     setSection('analytics');
                   }}
                 />
@@ -706,14 +709,47 @@ export function AdminDashboardPage() {
             onCreateGalleryFromBooking={handleCreateGalleryFromBooking}
           />
         ) : section === 'analytics' ? (
-          <GalleryAnalyticsView
-            galleries={overview?.galleries || []}
-            initialGalleryId={analyticsGalleryId}
-            onManageGallery={(galleryId) => {
-              setSection('galleries');
-              void handleSelectGallery(galleryId);
-            }}
-          />
+          <div className="space-y-6">
+            <div className="inline-flex items-center gap-1 rounded-lg bg-[#F3EFE9] p-1 dark:bg-[#141416]">
+              <button
+                type="button"
+                aria-pressed={analyticsTab === 'site'}
+                onClick={() => setAnalyticsTab('site')}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  analyticsTab === 'site'
+                    ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#242429] dark:text-[#F5F3EE]'
+                    : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
+                }`}
+              >
+                Site Overview
+              </button>
+              <button
+                type="button"
+                aria-pressed={analyticsTab === 'galleries'}
+                onClick={() => setAnalyticsTab('galleries')}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors ${
+                  analyticsTab === 'galleries'
+                    ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#242429] dark:text-[#F5F3EE]'
+                    : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
+                }`}
+              >
+                Gallery Views
+              </button>
+            </div>
+
+            {analyticsTab === 'site' ? (
+              <SiteAnalyticsView />
+            ) : (
+              <GalleryAnalyticsView
+                galleries={overview?.galleries || []}
+                initialGalleryId={analyticsGalleryId}
+                onManageGallery={(galleryId) => {
+                  setSection('galleries');
+                  void handleSelectGallery(galleryId);
+                }}
+              />
+            )}
+          </div>
         ) : section === 'battery' ? (
           <BatteryDischargeHistoryChart />
         ) : (

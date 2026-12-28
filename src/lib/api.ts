@@ -23,6 +23,7 @@ import type {
   ProofingGalleryResponse,
   PublicShareListResponse,
   ReactionType,
+  SiteAnalyticsResponse,
   WatermarkPreset,
 } from '../types';
 
@@ -1104,6 +1105,36 @@ export function uploadPublicShareFile(
     xhr.onerror = () => reject(new Error('Network error while uploading file'));
     xhr.send(form);
   });
+}
+
+export function recordSiteVisit(pathname: string): void {
+  if (typeof window === 'undefined') return;
+  const cleanPath = String(pathname || '/').split('?')[0].split('#')[0];
+  if (cleanPath === '/admin' || cleanPath.startsWith('/admin/')) return;
+
+  let sessionId = '';
+  try {
+    sessionId = sessionStorage.getItem('mwac_visit_sid') || '';
+    if (!sessionId) {
+      sessionId = `vs_${crypto.randomUUID()}`;
+      sessionStorage.setItem('mwac_visit_sid', sessionId);
+    }
+  } catch {
+    sessionId = '';
+  }
+
+  void fetch('/api/analytics/visit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: cleanPath, sessionId }),
+    keepalive: true,
+  }).catch(() => {
+    // Ignore analytics transport failures silently
+  });
+}
+
+export async function fetchSiteAnalytics(days: AnalyticsRangeDays = 7): Promise<SiteAnalyticsResponse> {
+  return requestJson<SiteAnalyticsResponse>(`/api/admin/analytics/site?days=${days}`);
 }
 
 export function formatBytes(bytes: number): string {

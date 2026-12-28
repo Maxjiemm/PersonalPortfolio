@@ -439,3 +439,52 @@ export interface PublicShareListResponse {
   subfolders: Array<{ name: string; subPath: string }>;
 }
 
+export interface SiteAnalyticsDailyPoint {
+  date: string;
+  label: string;
+  visits: number;
+  uniqueVisitors: number;
+  errors: number;
+}
+
+export interface SiteAnalyticsPageItem {
+  path: string;
+  section: string;
+  label: string;
+  visits: number;
+  uniqueVisitors: number;
+  sharePct: number;
+}
+
+export interface SiteAnalyticsCountryItem {
+  code: string;
+  name: string;
+  visits: number;
+  uniqueVisitors: number;
+  sharePct: number;
+}
+
+export interface SiteAnalyticsErrorItem {
+  path: string;
+  statusCode: number;
+  errorKind: string;
+  count: number;
+  lastOccurredAt: string;
+}
+
+export interface SiteAnalyticsResponse {
+  rangeDays: AnalyticsRangeDays;
+  summary: {
+    totalVisits: number;
+    uniqueVisitors: number;
+    totalErrors: number;
+    busiestDay: { date: string; label: string; visits: number } | null;
+    countriesCount: number;
+    topCountry: { code: string; name: string; visits: number } | null;
+  };
+  daily: SiteAnalyticsDailyPoint[];
+  pages: SiteAnalyticsPageItem[];
+  countries: SiteAnalyticsCountryItem[];
+  recentErrors: SiteAnalyticsErrorItem[];
+}
+

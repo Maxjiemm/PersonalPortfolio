@@ -7,13 +7,18 @@ interface WorkerEnv extends ApiEnv {
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx?: { waitUntil(promise: Promise<unknown>): void }
+  ): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
       return onRequest({
         request,
         env,
         params: {},
+        waitUntil: ctx ? (promise) => ctx.waitUntil(promise) : undefined,
       });
     }
     return env.ASSETS.fetch(request);

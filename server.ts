@@ -62,6 +62,12 @@ import {
   type NasAlertConfig,
   type NasAlertLogItem,
 } from './lib/nasAlerts';
+import {
+  getCountryName,
+  normalizeCountryCode,
+  normalizeVisitedRoute,
+  sanitizeErrorPath,
+} from './lib/analytics';
 
 dotenv.config();
 
@@ -120,6 +126,26 @@ db.exec(`
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_nas_alert_log_code_time ON nas_alert_log(code, created_at DESC);
+  CREATE TABLE IF NOT EXISTS site_visits (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    section TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT 'UNKNOWN',
+    session_id TEXT NOT NULL DEFAULT '',
+    visited_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE TABLE IF NOT EXISTS site_errors (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    status_code INTEGER NOT NULL DEFAULT 500,
+    error_kind TEXT NOT NULL DEFAULT 'server_error',
+    country TEXT NOT NULL DEFAULT 'UNKNOWN',
+    occurred_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_site_visits_time ON site_visits(visited_at);
+  CREATE INDEX IF NOT EXISTS idx_site_visits_path ON site_visits(path, visited_at);
+  CREATE INDEX IF NOT EXISTS idx_site_visits_country ON site_visits(country, visited_at);
+  CREATE INDEX IF NOT EXISTS idx_site_errors_time ON site_errors(occurred_at);
 `);
 
 function getReqClientIp(req: express.Request): string {
@@ -1622,6 +1648,81 @@ async function startServer() {
 
   app.use(express.json({ limit: '2mb' }));
 
+  // Lightweight server/API error recorder for the Admin Site Analytics view
+  app.use('/api', (req, res, next) => {
+    const reqPath = req.originalUrl || req.path || '/api';
+    res.on('finish', () => {
+      if (reqPath.startsWith('/api/analytics')) return;
+      const status = res.statusCode;
+      if (status < 500 && status !== 404) return;
+      try {
+        const ip = getReqClientIp(req);
+        const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'unknown';
+        const cfCountry = Array.isArray(req.headers['cf-ipcountry'])
+          ? req.headers['cf-ipcountry'][0]
+          : req.headers['cf-ipcountry'];
+        const country = normalizeCountryCode(cfCountry, isLocal);
+        const errorKind = status >= 500 ? 'server_error' : 'not_found';
+        db.prepare(
+          `INSERT INTO site_errors (id, path, status_code, error_kind, country, occurred_at)
+           VALUES (?, ?, ?, ?, ?, datetime('now'))`
+        ).run(randomHex(10), sanitizeErrorPath(reqPath), status, errorKind, country);
+      } catch {
+        // Never disrupt responses for analytics logging
+      }
+    });
+    next();
+  });
+
+  // Public anonymous page-visit recorder (ignores /admin)
+  app.post('/api/analytics/visit', (req, res) => {
+    const ip = getReqClientIp(req);
+    const rl = checkSqliteRateLimit(`visit:${ip}`, 120, 60);
+    if (!rl.allowed) {
+      res.status(429).json({ ok: false });
+      return;
+    }
+
+    const body = req.body || {};
+    const route = normalizeVisitedRoute(String(body.path || ''));
+    if (!route) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+
+    const sessionId = String(body.sessionId || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === 'unknown';
+    const cfCountry = Array.isArray(req.headers['cf-ipcountry'])
+      ? req.headers['cf-ipcountry'][0]
+      : req.headers['cf-ipcountry'];
+    const country = normalizeCountryCode(cfCountry, isLocal);
+
+    if (sessionId) {
+      const dup = db
+        .prepare(
+          `SELECT id FROM site_visits
+           WHERE session_id = ? AND path = ? AND visited_at >= datetime('now', '-3 seconds')
+           LIMIT 1`
+        )
+        .get(sessionId, route.path);
+      if (dup) {
+        res.json({ ok: true, deduped: true });
+        return;
+      }
+    }
+
+    db.prepare(
+      `INSERT INTO site_visits (id, path, section, country, session_id, visited_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))`
+    ).run(randomHex(10), route.path, route.section, country, sessionId);
+
+    res.json({ ok: true });
+  });
+
   // Local disk preview fallback route (used only locally when NAS_API_KEY is unset; strictly allows only portfolio/* and <slug>/previews/*)
   app.get('/api/local-media/*', (req, res) => {
     let rawKey = '';
@@ -2673,6 +2774,208 @@ async function startServer() {
         priority: Number(r.priority || 0),
         featured: Boolean(r.featured),
         isSeeded: Boolean(r.is_seeded),
+      })),
+    });
+  });
+
+  // Admin Site Analytics (Visits, Errors, Pages & Sections, Countries)
+  app.get('/api/admin/analytics/site', requireAdmin, (req, res) => {
+    const rawDays = Number(req.query.days || 7);
+    const days = [7, 14, 30, 90].includes(rawDays) ? rawDays : 7;
+
+    try {
+      db.prepare("DELETE FROM site_visits WHERE visited_at < datetime('now', '-95 days')").run();
+      db.prepare("DELETE FROM site_errors WHERE occurred_at < datetime('now', '-95 days')").run();
+    } catch {
+      // ignore prune error
+    }
+
+    const now = new Date();
+    const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const startDate = new Date(todayUtc);
+    startDate.setUTCDate(startDate.getUTCDate() - (days - 1));
+    const startIso = startDate.toISOString().slice(0, 10);
+
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const bucketKeys: string[] = [];
+    const bucketMap = new Map<
+      string,
+      { date: string; label: string; visits: number; uniqueVisitors: number; errors: number }
+    >();
+
+    for (let i = 0; i < days; i++) {
+      const d = new Date(startDate);
+      d.setUTCDate(startDate.getUTCDate() + i);
+      const iso = d.toISOString().slice(0, 10);
+      const label = `${monthNames[d.getUTCMonth()]} ${d.getUTCDate()}`;
+      bucketKeys.push(iso);
+      bucketMap.set(iso, { date: iso, label, visits: 0, uniqueVisitors: 0, errors: 0 });
+    }
+
+    const dailyVisitRows = db
+      .prepare(
+        `SELECT substr(visited_at, 1, 10) AS day,
+                COUNT(*) AS visits,
+                COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+         FROM site_visits
+         WHERE substr(visited_at, 1, 10) >= ?
+         GROUP BY day
+         ORDER BY day ASC`
+      )
+      .all(startIso) as Array<{ day: string; visits: number; unique_visitors: number }>;
+
+    for (const row of dailyVisitRows) {
+      const bucket = bucketMap.get(row.day);
+      if (bucket) {
+        bucket.visits = Number(row.visits || 0);
+        bucket.uniqueVisitors = Number(row.unique_visitors || 0);
+      }
+    }
+
+    const dailyErrorRows = db
+      .prepare(
+        `SELECT substr(occurred_at, 1, 10) AS day,
+                COUNT(*) AS errors
+         FROM site_errors
+         WHERE substr(occurred_at, 1, 10) >= ?
+         GROUP BY day
+         ORDER BY day ASC`
+      )
+      .all(startIso) as Array<{ day: string; errors: number }>;
+
+    for (const row of dailyErrorRows) {
+      const bucket = bucketMap.get(row.day);
+      if (bucket) {
+        bucket.errors = Number(row.errors || 0);
+      }
+    }
+
+    const summaryVisitRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total_visits,
+                COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+         FROM site_visits
+         WHERE substr(visited_at, 1, 10) >= ?`
+      )
+      .get(startIso) as { total_visits: number; unique_visitors: number } | undefined;
+
+    const summaryErrorRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total_errors
+         FROM site_errors
+         WHERE substr(occurred_at, 1, 10) >= ?`
+      )
+      .get(startIso) as { total_errors: number } | undefined;
+
+    const totalVisits = Number(summaryVisitRow?.total_visits || 0);
+    const uniqueVisitors = Number(summaryVisitRow?.unique_visitors || 0);
+    const totalErrors = Number(summaryErrorRow?.total_errors || 0);
+
+    const daily = bucketKeys.map((k) => bucketMap.get(k)!);
+    let busiestDay: { date: string; label: string; visits: number } | null = null;
+    for (const point of daily) {
+      if (point.visits > 0 && (!busiestDay || point.visits > busiestDay.visits)) {
+        busiestDay = { date: point.date, label: point.label, visits: point.visits };
+      }
+    }
+
+    const pageRows = db
+      .prepare(
+        `SELECT path,
+                MAX(section) AS section,
+                COUNT(*) AS visits,
+                COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+         FROM site_visits
+         WHERE substr(visited_at, 1, 10) >= ?
+         GROUP BY path
+         ORDER BY visits DESC
+         LIMIT 20`
+      )
+      .all(startIso) as Array<{ path: string; section: string; visits: number; unique_visitors: number }>;
+
+    const countryRows = db
+      .prepare(
+        `SELECT country,
+                COUNT(*) AS visits,
+                COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+         FROM site_visits
+         WHERE substr(visited_at, 1, 10) >= ?
+         GROUP BY country
+         ORDER BY visits DESC`
+      )
+      .all(startIso) as Array<{ country: string; visits: number; unique_visitors: number }>;
+
+    const realCountries = countryRows.filter(
+      (r) => r.country && r.country !== 'LOCAL' && r.country !== 'UNKNOWN'
+    );
+    const topCountryRow = realCountries[0] || null;
+
+    const recentErrorRows = db
+      .prepare(
+        `SELECT path,
+                status_code,
+                error_kind,
+                COUNT(*) AS cnt,
+                MAX(occurred_at) AS last_occurred_at
+         FROM site_errors
+         WHERE substr(occurred_at, 1, 10) >= ?
+         GROUP BY path, status_code, error_kind
+         ORDER BY cnt DESC, last_occurred_at DESC
+         LIMIT 10`
+      )
+      .all(startIso) as Array<{
+      path: string;
+      status_code: number;
+      error_kind: string;
+      cnt: number;
+      last_occurred_at: string;
+    }>;
+
+    res.json({
+      rangeDays: days,
+      summary: {
+        totalVisits,
+        uniqueVisitors,
+        totalErrors,
+        busiestDay,
+        countriesCount: realCountries.length,
+        topCountry: topCountryRow
+          ? {
+              code: topCountryRow.country,
+              name: getCountryName(topCountryRow.country),
+              visits: Number(topCountryRow.visits || 0),
+            }
+          : null,
+      },
+      daily,
+      pages: pageRows.map((row) => {
+        const visits = Number(row.visits || 0);
+        return {
+          path: row.path,
+          section: row.section || row.path,
+          label: row.path,
+          visits,
+          uniqueVisitors: Number(row.unique_visitors || 0),
+          sharePct: totalVisits > 0 ? Math.round((visits / totalVisits) * 100) : 0,
+        };
+      }),
+      countries: countryRows.map((row) => {
+        const visits = Number(row.visits || 0);
+        const code = String(row.country || 'UNKNOWN').toUpperCase();
+        return {
+          code,
+          name: getCountryName(code),
+          visits,
+          uniqueVisitors: Number(row.unique_visitors || 0),
+          sharePct: totalVisits > 0 ? Math.round((visits / totalVisits) * 100) : 0,
+        };
+      }),
+      recentErrors: recentErrorRows.map((row) => ({
+        path: row.path,
+        statusCode: Number(row.status_code || 500),
+        errorKind: row.error_kind || 'server_error',
+        count: Number(row.cnt || 0),
+        lastOccurredAt: row.last_occurred_at,
       })),
     });
   });

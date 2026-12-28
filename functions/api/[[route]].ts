@@ -62,6 +62,12 @@ import {
   type NasAlertConfig,
   type NasAlertLogItem,
 } from '../../lib/nasAlerts';
+import {
+  getCountryName,
+  normalizeCountryCode,
+  normalizeVisitedRoute,
+  sanitizeErrorPath,
+} from '../../lib/analytics';
 
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
@@ -91,6 +97,7 @@ interface PagesContext {
   request: Request;
   env: Env;
   params: { route?: string[] };
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 const ADMIN_COOKIE_NAME = 'mwac_admin_session';
@@ -105,6 +112,70 @@ const encoder = new TextEncoder();
 let storageColumnsEnsured = false;
 let nasSharesTableEnsured = false;
 let securityAndAlertTablesEnsured = false;
+let siteAnalyticsTablesEnsured = false;
+
+async function ensureSiteAnalyticsTables(db: D1Database): Promise<void> {
+  if (siteAnalyticsTablesEnsured) return;
+  try {
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS site_visits (
+          id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          section TEXT NOT NULL DEFAULT '',
+          country TEXT NOT NULL DEFAULT 'UNKNOWN',
+          session_id TEXT NOT NULL DEFAULT '',
+          visited_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`
+      )
+      .run();
+    await db
+      .prepare(
+        `CREATE TABLE IF NOT EXISTS site_errors (
+          id TEXT PRIMARY KEY,
+          path TEXT NOT NULL,
+          status_code INTEGER NOT NULL DEFAULT 500,
+          error_kind TEXT NOT NULL DEFAULT 'server_error',
+          country TEXT NOT NULL DEFAULT 'UNKNOWN',
+          occurred_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`
+      )
+      .run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_site_visits_time ON site_visits(visited_at)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_site_visits_path ON site_visits(path, visited_at)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_site_visits_country ON site_visits(country, visited_at)').run();
+    await db.prepare('CREATE INDEX IF NOT EXISTS idx_site_errors_time ON site_errors(occurred_at)').run();
+    siteAnalyticsTablesEnsured = true;
+  } catch {
+    // Ignore if already created
+  }
+}
+
+function getRequestCountry(request: Request): string {
+  const cfCountry = (request as Request & { cf?: { country?: string } }).cf?.country;
+  return normalizeCountryCode(cfCountry || request.headers.get('cf-ipcountry'), false);
+}
+
+async function recordWorkerSiteError(
+  db: D1Database,
+  rawPath: string,
+  statusCode: number,
+  country: string
+): Promise<void> {
+  try {
+    await ensureSiteAnalyticsTables(db);
+    const errorKind = statusCode >= 500 ? 'server_error' : 'not_found';
+    await db
+      .prepare(
+        `INSERT INTO site_errors (id, path, status_code, error_kind, country, occurred_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))`
+      )
+      .bind(randomHex(10), sanitizeErrorPath(rawPath), statusCode, errorKind, country)
+      .run();
+  } catch {
+    // Never disrupt API responses for analytics logging
+  }
+}
 
 async function ensurePhotoStorageColumns(db: D1Database): Promise<void> {
   if (storageColumnsEnsured) return;
@@ -884,7 +955,7 @@ async function deleteGalleryWithNasCleanup(
 // Main Pages Function / Worker Entrypoint
 // ---------------------------------------------------------------------------
 
-export const onRequest = async (context: PagesContext): Promise<Response> => {
+const handleApiRequest = async (context: PagesContext): Promise<Response> => {
   const { request, env } = context;
   const url = new URL(request.url);
   const pathname = url.pathname.replace(/^\/api/, '') || '/';
@@ -892,6 +963,49 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   const nasConfig = getNasConfig(env);
 
   try {
+    // -----------------------------------------------------------------------
+    // Public Anonymous Site Visit Tracker (excludes /admin)
+    // -----------------------------------------------------------------------
+    if (method === 'POST' && pathname === '/analytics/visit') {
+      const rl = await checkRateLimit(env.DB, `visit:${getClientIp(request)}`, 120, 60);
+      if (!rl.allowed) {
+        return json({ ok: false }, 429);
+      }
+      await ensureSiteAnalyticsTables(env.DB);
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const route = normalizeVisitedRoute(String(body.path || ''));
+      if (!route) {
+        return json({ ok: true, ignored: true });
+      }
+      const sessionId = String(body.sessionId || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 64);
+      const country = getRequestCountry(request);
+
+      if (sessionId) {
+        const dup = await env.DB.prepare(
+          `SELECT id FROM site_visits
+           WHERE session_id = ? AND path = ? AND visited_at >= datetime('now', '-3 seconds')
+           LIMIT 1`
+        )
+          .bind(sessionId, route.path)
+          .first();
+        if (dup) {
+          return json({ ok: true, deduped: true });
+        }
+      }
+
+      await env.DB.prepare(
+        `INSERT INTO site_visits (id, path, section, country, session_id, visited_at)
+         VALUES (?, ?, ?, ?, ?, datetime('now'))`
+      )
+        .bind(randomHex(10), route.path, route.section, country, sessionId)
+        .run();
+
+      return json({ ok: true });
+    }
+
     // -----------------------------------------------------------------------
     // Public NAS Gateway Health Probe (omits internal root item counts)
     // -----------------------------------------------------------------------
@@ -2467,6 +2581,211 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
       });
     }
 
+    // Admin Site Analytics (Visits, Errors, Pages & Sections, Countries)
+    if (method === 'GET' && pathname === '/admin/analytics/site') {
+      await ensureSiteAnalyticsTables(env.DB);
+      const rawDays = Number(url.searchParams.get('days') || 7);
+      const days = [7, 14, 30, 90].includes(rawDays) ? rawDays : 7;
+
+      // Best-effort 95-day retention cleanup
+      await Promise.allSettled([
+        env.DB.prepare("DELETE FROM site_visits WHERE visited_at < datetime('now', '-95 days')").run(),
+        env.DB.prepare("DELETE FROM site_errors WHERE occurred_at < datetime('now', '-95 days')").run(),
+      ]);
+
+      const now = new Date();
+      const todayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      const startDate = new Date(todayUtc);
+      startDate.setUTCDate(startDate.getUTCDate() - (days - 1));
+      const startIso = startDate.toISOString().slice(0, 10);
+
+      const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const bucketKeys: string[] = [];
+      const bucketMap = new Map<
+        string,
+        { date: string; label: string; visits: number; uniqueVisitors: number; errors: number }
+      >();
+
+      for (let i = 0; i < days; i++) {
+        const d = new Date(startDate);
+        d.setUTCDate(startDate.getUTCDate() + i);
+        const iso = d.toISOString().slice(0, 10);
+        const label = `${monthNames[d.getUTCMonth()]} ${d.getUTCDate()}`;
+        bucketKeys.push(iso);
+        bucketMap.set(iso, { date: iso, label, visits: 0, uniqueVisitors: 0, errors: 0 });
+      }
+
+      const [
+        dailyVisitsRes,
+        dailyErrorsRes,
+        summaryVisitRow,
+        summaryErrorRow,
+        pagesRes,
+        countriesRes,
+        recentErrorsRes,
+      ] = await Promise.all([
+        env.DB.prepare(
+          `SELECT substr(visited_at, 1, 10) AS day,
+                  COUNT(*) AS visits,
+                  COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+           FROM site_visits
+           WHERE substr(visited_at, 1, 10) >= ?
+           GROUP BY day
+           ORDER BY day ASC`
+        )
+          .bind(startIso)
+          .all<{ day: string; visits: number; unique_visitors: number }>(),
+        env.DB.prepare(
+          `SELECT substr(occurred_at, 1, 10) AS day,
+                  COUNT(*) AS errors
+           FROM site_errors
+           WHERE substr(occurred_at, 1, 10) >= ?
+           GROUP BY day
+           ORDER BY day ASC`
+        )
+          .bind(startIso)
+          .all<{ day: string; errors: number }>(),
+        env.DB.prepare(
+          `SELECT COUNT(*) AS total_visits,
+                  COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+           FROM site_visits
+           WHERE substr(visited_at, 1, 10) >= ?`
+        )
+          .bind(startIso)
+          .first<{ total_visits: number; unique_visitors: number }>(),
+        env.DB.prepare(
+          `SELECT COUNT(*) AS total_errors
+           FROM site_errors
+           WHERE substr(occurred_at, 1, 10) >= ?`
+        )
+          .bind(startIso)
+          .first<{ total_errors: number }>(),
+        env.DB.prepare(
+          `SELECT path,
+                  MAX(section) AS section,
+                  COUNT(*) AS visits,
+                  COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+           FROM site_visits
+           WHERE substr(visited_at, 1, 10) >= ?
+           GROUP BY path
+           ORDER BY visits DESC
+           LIMIT 20`
+        )
+          .bind(startIso)
+          .all<{ path: string; section: string; visits: number; unique_visitors: number }>(),
+        env.DB.prepare(
+          `SELECT country,
+                  COUNT(*) AS visits,
+                  COUNT(DISTINCT NULLIF(session_id, '')) AS unique_visitors
+           FROM site_visits
+           WHERE substr(visited_at, 1, 10) >= ?
+           GROUP BY country
+           ORDER BY visits DESC`
+        )
+          .bind(startIso)
+          .all<{ country: string; visits: number; unique_visitors: number }>(),
+        env.DB.prepare(
+          `SELECT path,
+                  status_code,
+                  error_kind,
+                  COUNT(*) AS cnt,
+                  MAX(occurred_at) AS last_occurred_at
+           FROM site_errors
+           WHERE substr(occurred_at, 1, 10) >= ?
+           GROUP BY path, status_code, error_kind
+           ORDER BY cnt DESC, last_occurred_at DESC
+           LIMIT 10`
+        )
+          .bind(startIso)
+          .all<{
+            path: string;
+            status_code: number;
+            error_kind: string;
+            cnt: number;
+            last_occurred_at: string;
+          }>(),
+      ]);
+
+      for (const row of dailyVisitsRes.results) {
+        const bucket = bucketMap.get(String(row.day));
+        if (bucket) {
+          bucket.visits = Number(row.visits || 0);
+          bucket.uniqueVisitors = Number(row.unique_visitors || 0);
+        }
+      }
+      for (const row of dailyErrorsRes.results) {
+        const bucket = bucketMap.get(String(row.day));
+        if (bucket) {
+          bucket.errors = Number(row.errors || 0);
+        }
+      }
+
+      const totalVisits = Number(summaryVisitRow?.total_visits || 0);
+      const uniqueVisitors = Number(summaryVisitRow?.unique_visitors || 0);
+      const totalErrors = Number(summaryErrorRow?.total_errors || 0);
+
+      const daily = bucketKeys.map((k) => bucketMap.get(k)!);
+      let busiestDay: { date: string; label: string; visits: number } | null = null;
+      for (const point of daily) {
+        if (point.visits > 0 && (!busiestDay || point.visits > busiestDay.visits)) {
+          busiestDay = { date: point.date, label: point.label, visits: point.visits };
+        }
+      }
+
+      const realCountries = countriesRes.results.filter(
+        (r) => r.country && r.country !== 'LOCAL' && r.country !== 'UNKNOWN'
+      );
+      const topCountryRow = realCountries[0] || null;
+
+      return json({
+        rangeDays: days,
+        summary: {
+          totalVisits,
+          uniqueVisitors,
+          totalErrors,
+          busiestDay,
+          countriesCount: realCountries.length,
+          topCountry: topCountryRow
+            ? {
+                code: String(topCountryRow.country),
+                name: getCountryName(String(topCountryRow.country)),
+                visits: Number(topCountryRow.visits || 0),
+              }
+            : null,
+        },
+        daily,
+        pages: pagesRes.results.map((row) => {
+          const visits = Number(row.visits || 0);
+          return {
+            path: String(row.path),
+            section: String(row.section || row.path),
+            label: String(row.path),
+            visits,
+            uniqueVisitors: Number(row.unique_visitors || 0),
+            sharePct: totalVisits > 0 ? Math.round((visits / totalVisits) * 100) : 0,
+          };
+        }),
+        countries: countriesRes.results.map((row) => {
+          const visits = Number(row.visits || 0);
+          const code = String(row.country || 'UNKNOWN').toUpperCase();
+          return {
+            code,
+            name: getCountryName(code),
+            visits,
+            uniqueVisitors: Number(row.unique_visitors || 0),
+            sharePct: totalVisits > 0 ? Math.round((visits / totalVisits) * 100) : 0,
+          };
+        }),
+        recentErrors: recentErrorsRes.results.map((row) => ({
+          path: String(row.path),
+          statusCode: Number(row.status_code || 500),
+          errorKind: String(row.error_kind || 'server_error'),
+          count: Number(row.cnt || 0),
+          lastOccurredAt: String(row.last_occurred_at || ''),
+        })),
+      });
+    }
+
     // Admin Gallery Views Analytics (Daily Time-Series for Recharts)
     if (method === 'GET' && pathname === '/admin/analytics/views') {
       const rawDays = Number(url.searchParams.get('days') || 30);
@@ -3720,4 +4039,25 @@ export const onRequest = async (context: PagesContext): Promise<Response> => {
   } catch {
     return json({ error: 'Internal server error' }, 500);
   }
+};
+
+export const onRequest = async (context: PagesContext): Promise<Response> => {
+  const response = await handleApiRequest(context);
+  const url = new URL(context.request.url);
+  const pathname = url.pathname.replace(/^\/api/, '') || '/';
+  if (
+    !pathname.startsWith('/analytics') &&
+    (response.status >= 500 || response.status === 404)
+  ) {
+    const recordPromise = recordWorkerSiteError(
+      context.env.DB,
+      url.pathname,
+      response.status,
+      getRequestCountry(context.request)
+    );
+    if (context.waitUntil) {
+      context.waitUntil(recordPromise);
+    }
+  }
+  return response;
 };

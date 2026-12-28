@@ -123,6 +123,24 @@ CREATE TABLE IF NOT EXISTS nas_shares (
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS site_visits (
+  id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  section TEXT NOT NULL DEFAULT '',
+  country TEXT NOT NULL DEFAULT 'UNKNOWN',
+  session_id TEXT NOT NULL DEFAULT '',
+  visited_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS site_errors (
+  id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  status_code INTEGER NOT NULL DEFAULT 500,
+  error_kind TEXT NOT NULL DEFAULT 'server_error',
+  country TEXT NOT NULL DEFAULT 'UNKNOWN',
+  occurred_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_galleries_slug ON galleries(slug);
 CREATE INDEX IF NOT EXISTS idx_galleries_delivery_token ON galleries(delivery_token);
 CREATE INDEX IF NOT EXISTS idx_photos_gallery_sort ON photos(gallery_id, sort_order);
@@ -133,3 +151,7 @@ CREATE INDEX IF NOT EXISTS idx_gallery_views_gallery_date ON gallery_views(galle
 CREATE INDEX IF NOT EXISTS idx_bookings_status_created ON bookings(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_nas_shares_token ON nas_shares(token);
 CREATE INDEX IF NOT EXISTS idx_nas_shares_root ON nas_shares(root_path);
+CREATE INDEX IF NOT EXISTS idx_site_visits_time ON site_visits(visited_at);
+CREATE INDEX IF NOT EXISTS idx_site_visits_path ON site_visits(path, visited_at);
+CREATE INDEX IF NOT EXISTS idx_site_visits_country ON site_visits(country, visited_at);
+CREATE INDEX IF NOT EXISTS idx_site_errors_time ON site_errors(occurred_at);
