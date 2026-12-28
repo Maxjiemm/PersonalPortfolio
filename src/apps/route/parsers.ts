@@ -824,7 +824,7 @@ export function prepareAnimatedRoute(
       }
     }
 
-    const maxPts = options?.maxPoints ?? 650;
+    const maxPts = options?.maxPoints ?? 1200;
     let working = deduped.length > maxPts ? simplifyPathRdp(deduped, 0.08) : deduped;
     if (working.length > maxPts) {
       const step = (working.length - 1) / (maxPts - 1);

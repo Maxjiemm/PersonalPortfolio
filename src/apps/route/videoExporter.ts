@@ -94,7 +94,7 @@ export async function exportRouteVideo(
     config,
     (ratio) => callbacks.onProgress(ratio * 0.28),
     signal,
-    24
+    Math.min(42, Math.max(24, Math.round(config.durationSec * 0.9)))
   );
 
   if (signal?.aborted) {

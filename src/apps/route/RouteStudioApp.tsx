@@ -1386,7 +1386,7 @@ export default function RouteStudioApp() {
                     <input
                       type="range"
                       min={5}
-                      max={30}
+                      max={45}
                       step={1}
                       value={config.durationSec}
                       onChange={(e) =>

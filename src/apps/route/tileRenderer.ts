@@ -10,6 +10,7 @@ import {
   TRANSPORT_LABELS,
   type AnimationConfig,
   type MapStyleId,
+  type RecapStats,
   type RoutePoint,
   type TransportMode,
 } from './types';
@@ -278,42 +279,184 @@ function computeOverviewCamera(
   return computeBoundsCamera(minLat, maxLat, minLng, maxLng, width, height, 0.14, 0.18);
 }
 
-function cumulativeBoundsCameraAt(
+const recapCameraCache = new WeakMap<RoutePoint[], Map<string, CameraState[]>>();
+const recapStatsCache = new WeakMap<RoutePoint[], RecapStats>();
+
+function getCachedRecapStats(points: RoutePoint[]): RecapStats {
+  const cached = recapStatsCache.get(points);
+  if (cached) return cached;
+  const computed = computeRecapStats(points);
+  recapStatsCache.set(points, computed);
+  return computed;
+}
+
+const RECAP_KEYFRAME_COUNT = 128;
+const RECAP_GAUSS_KERNEL = [0.06, 0.12, 0.19, 0.26, 0.19, 0.12, 0.06];
+
+function smoothCameraCurvePass(curve: CameraState[]): CameraState[] {
+  const n = curve.length;
+  const out: CameraState[] = new Array(n);
+  const half = Math.floor(RECAP_GAUSS_KERNEL.length / 2);
+  for (let i = 0; i < n; i++) {
+    let lat = 0;
+    let lng = 0;
+    let zoom = 0;
+    let totalW = 0;
+    for (let k = -half; k <= half; k++) {
+      const idx = Math.max(0, Math.min(n - 1, i + k));
+      const w = RECAP_GAUSS_KERNEL[k + half];
+      lat += curve[idx].centerLat * w;
+      lng += curve[idx].centerLng * w;
+      zoom += curve[idx].zoom * w;
+      totalW += w;
+    }
+    out[i] = {
+      centerLat: lat / totalW,
+      centerLng: lng / totalW,
+      zoom: zoom / totalW,
+    };
+  }
+  return out;
+}
+
+function buildRecapCameraCurve(
   points: RoutePoint[],
-  progress: number,
   width: number,
   height: number,
-  config: AnimationConfig,
-  overviewZoom: number,
-  maxStyleZoom: number
-): CameraState {
-  const clamped = Math.max(0, Math.min(1, progress));
-  const sampled = sampleRouteAtProgress(points, clamped, config.pacingMode);
-  let minLat = sampled.lat;
-  let maxLat = sampled.lat;
-  let minLng = sampled.lng;
-  let maxLng = sampled.lng;
-  for (let i = 0; i <= sampled.pointIndex; i++) {
-    const p = points[i];
-    if (p.lat < minLat) minLat = p.lat;
-    if (p.lat > maxLat) maxLat = p.lat;
-    if (p.lng < minLng) minLng = p.lng;
-    if (p.lng > maxLng) maxLng = p.lng;
+  config: AnimationConfig
+): CameraState[] {
+  const overview = computeOverviewCamera(points, width, height);
+  if (points.length < 2) {
+    return Array.from({ length: RECAP_KEYFRAME_COUNT }, () => overview);
   }
 
-  const startZoom = Math.max(overviewZoom, Math.min(maxStyleZoom, config.followZoom, 9.5));
-  const boundsCam = computeBoundsCamera(minLat, maxLat, minLng, maxLng, width, height, 0.16, 0.2);
-  // Keep initial moments framed comfortably zoomed in rather than jumping to 13.5
-  const latSpan = maxLat - minLat;
-  const lngSpan = maxLng - minLng;
-  if (latSpan < 0.08 && lngSpan < 0.08) {
-    return { centerLat: sampled.lat, centerLng: sampled.lng, zoom: startZoom };
+  const maxStyleZoom = MAP_STYLES[config.mapStyle].maxZoom;
+  const startZoom = Math.max(overview.zoom, Math.min(maxStyleZoom, config.followZoom, 9.2));
+
+  // Pre-sample positions once so 3,000+ point tracks build the curve in a single O(N) pass
+  const positions = new Array(RECAP_KEYFRAME_COUNT);
+  for (let k = 0; k < RECAP_KEYFRAME_COUNT; k++) {
+    positions[k] = sampleRouteAtProgress(
+      points,
+      k / (RECAP_KEYFRAME_COUNT - 1),
+      config.pacingMode
+    );
   }
-  return {
-    centerLat: boundsCam.centerLat,
-    centerLng: boundsCam.centerLng,
-    zoom: Math.max(overviewZoom, Math.min(startZoom, boundsCam.zoom)),
-  };
+
+  // Exponentially-decaying geographic envelope: expands smoothly ahead of distant trips,
+  // gradually contracts back in once far travel is behind (no hard window cutoff pops).
+  const alphaExpand = 0.42;
+  const alphaDecay = 0.048;
+  let envMinLat = positions[0].lat;
+  let envMaxLat = positions[0].lat;
+  let envMinLng = positions[0].lng;
+  let envMaxLng = positions[0].lng;
+
+  let rawCurve: CameraState[] = new Array(RECAP_KEYFRAME_COUNT);
+
+  for (let k = 0; k < RECAP_KEYFRAME_COUNT; k++) {
+    const cur = positions[k];
+    const ahead = positions[Math.min(RECAP_KEYFRAME_COUNT - 1, k + 4)];
+
+    // Find true bounding box of all raw vertices traversed since the previous keyframe
+    // so fast distant spikes in a 3,000+ point track are never missed between keyframes.
+    let segMinLat = Math.min(cur.lat, ahead.lat);
+    let segMaxLat = Math.max(cur.lat, ahead.lat);
+    let segMinLng = Math.min(cur.lng, ahead.lng);
+    let segMaxLng = Math.max(cur.lng, ahead.lng);
+    const prevIdx = k > 0 ? positions[k - 1].pointIndex : 0;
+    const endIdx = Math.min(points.length - 1, cur.pointIndex);
+    for (let i = prevIdx; i <= endIdx; i++) {
+      const p = points[i];
+      if (p.lat < segMinLat) segMinLat = p.lat;
+      if (p.lat > segMaxLat) segMaxLat = p.lat;
+      if (p.lng < segMinLng) segMinLng = p.lng;
+      if (p.lng > segMaxLng) segMaxLng = p.lng;
+    }
+
+    // Update each envelope edge: fast expand outward, gentle exponential decay inward toward cur
+    envMinLat =
+      segMinLat < envMinLat
+        ? envMinLat + (segMinLat - envMinLat) * alphaExpand
+        : envMinLat + (cur.lat - envMinLat) * alphaDecay;
+    envMaxLat =
+      segMaxLat > envMaxLat
+        ? envMaxLat + (segMaxLat - envMaxLat) * alphaExpand
+        : envMaxLat + (cur.lat - envMaxLat) * alphaDecay;
+    envMinLng =
+      segMinLng < envMinLng
+        ? envMinLng + (segMinLng - envMinLng) * alphaExpand
+        : envMinLng + (cur.lng - envMinLng) * alphaDecay;
+    envMaxLng =
+      segMaxLng > envMaxLng
+        ? envMaxLng + (segMaxLng - envMaxLng) * alphaExpand
+        : envMaxLng + (cur.lng - envMaxLng) * alphaDecay;
+
+    const latSpan = envMaxLat - envMinLat;
+    const lngSpan = envMaxLng - envMinLng;
+
+    let envCenterLat = cur.lat;
+    let envCenterLng = cur.lng;
+    let envZoom = startZoom;
+
+    if (latSpan >= 0.08 || lngSpan >= 0.08) {
+      const boundsCam = computeBoundsCamera(
+        envMinLat,
+        envMaxLat,
+        envMinLng,
+        envMaxLng,
+        width,
+        height,
+        0.16,
+        0.2
+      );
+      envCenterLat = boundsCam.centerLat;
+      envCenterLng = boundsCam.centerLng;
+      envZoom = Math.max(overview.zoom, Math.min(startZoom, boundsCam.zoom));
+    }
+
+    const pNorm = k / (RECAP_KEYFRAME_COUNT - 1);
+    const followBlend = 0.22 * (1 - pNorm * 0.5);
+    rawCurve[k] = {
+      centerLat: envCenterLat + (cur.lat - envCenterLat) * followBlend,
+      centerLng: envCenterLng + (cur.lng - envCenterLng) * followBlend,
+      zoom: envZoom,
+    };
+  }
+
+  // Two zero-phase Gaussian smoothing passes eliminate micro-commute jitter cleanly
+  let smoothed = smoothCameraCurvePass(smoothCameraCurvePass(rawCurve));
+
+  // Bidirectional max zoom-rate limiter (<= 0.18 zoom levels per keyframe step)
+  const maxRate = 0.18;
+  for (let i = 1; i < RECAP_KEYFRAME_COUNT; i++) {
+    const prevZ = smoothed[i - 1].zoom;
+    const z = smoothed[i].zoom;
+    if (z - prevZ > maxRate) smoothed[i].zoom = prevZ + maxRate;
+    else if (prevZ - z > maxRate) smoothed[i].zoom = prevZ - maxRate;
+  }
+  for (let i = RECAP_KEYFRAME_COUNT - 2; i >= 0; i--) {
+    const nextZ = smoothed[i + 1].zoom;
+    const z = smoothed[i].zoom;
+    if (z - nextZ > maxRate) smoothed[i].zoom = nextZ + maxRate;
+    else if (nextZ - z > maxRate) smoothed[i].zoom = nextZ - maxRate;
+  }
+
+  // Final pre-island pull-out (0.74 -> 0.89): ease smoothly to exact full overview
+  const settleStart = 0.74;
+  for (let k = 0; k < RECAP_KEYFRAME_COUNT; k++) {
+    const pNorm = k / (RECAP_KEYFRAME_COUNT - 1);
+    if (pNorm >= settleStart) {
+      const t = easeInOutCubic(Math.min(1, (pNorm - settleStart) / 0.15));
+      smoothed[k] = {
+        centerLat: smoothed[k].centerLat + (overview.centerLat - smoothed[k].centerLat) * t,
+        centerLng: smoothed[k].centerLng + (overview.centerLng - smoothed[k].centerLng) * t,
+        zoom: smoothed[k].zoom + (overview.zoom - smoothed[k].zoom) * t,
+      };
+    }
+  }
+
+  return smoothed;
 }
 
 function computeRecapCamera(
@@ -323,59 +466,33 @@ function computeRecapCamera(
   height: number,
   config: AnimationConfig
 ): CameraState {
-  const overview = computeOverviewCamera(points, width, height);
-  if (points.length < 2) return overview;
-
-  const maxStyleZoom = MAP_STYLES[config.mapStyle].maxZoom;
-  const offsets = [-0.07, -0.035, 0, 0.035, 0.07];
-  const weights = [0.12, 0.22, 0.32, 0.22, 0.12];
-
-  let lat = 0;
-  let lng = 0;
-  let zoom = 0;
-  let totalW = 0;
-  for (let i = 0; i < offsets.length; i++) {
-    const p = Math.max(0, Math.min(1, progress + offsets[i]));
-    const cam = cumulativeBoundsCameraAt(
-      points,
-      p,
-      width,
-      height,
-      config,
-      overview.zoom,
-      maxStyleZoom
-    );
-    lat += cam.centerLat * weights[i];
-    lng += cam.centerLng * weights[i];
-    zoom += cam.zoom * weights[i];
-    totalW += weights[i];
+  if (points.length < 2) {
+    return computeOverviewCamera(points, width, height);
   }
 
-  const cumLat = lat / totalW;
-  const cumLng = lng / totalW;
-  const cumZoom = Math.max(overview.zoom, zoom / totalW);
-
-  // Gently blend toward the moving traveler early on, then favor the full expanding reach
-  const followPos = smoothFollowCenter(points, progress, config.pacingMode);
-  const followBlend = 0.24 * (1 - Math.max(0, Math.min(1, progress)) * 0.65);
-  const blendedLat = cumLat + (followPos.lat - cumLat) * followBlend;
-  const blendedLng = cumLng + (followPos.lng - cumLng) * followBlend;
-
-  // Ease smoothly into the full overview (origin → furthest traveled city) over the final 18%
-  const settleStart = 0.82;
-  if (progress >= settleStart) {
-    const t = easeInOutCubic(Math.min(1, (progress - settleStart) / (1 - settleStart)));
-    return {
-      centerLat: blendedLat + (overview.centerLat - blendedLat) * t,
-      centerLng: blendedLng + (overview.centerLng - blendedLng) * t,
-      zoom: cumZoom + (overview.zoom - cumZoom) * t,
-    };
+  const key = `${width}x${height}:${config.pacingMode}:${config.followZoom.toFixed(1)}:${config.mapStyle}`;
+  let byConfig = recapCameraCache.get(points);
+  if (!byConfig) {
+    byConfig = new Map<string, CameraState[]>();
+    recapCameraCache.set(points, byConfig);
+  }
+  let curve = byConfig.get(key);
+  if (!curve) {
+    curve = buildRecapCameraCurve(points, width, height, config);
+    byConfig.set(key, curve);
   }
 
+  const clamped = Math.max(0, Math.min(1, progress));
+  const scaled = clamped * (curve.length - 1);
+  const idx0 = Math.floor(scaled);
+  const idx1 = Math.min(curve.length - 1, idx0 + 1);
+  const frac = scaled - idx0;
+  const a = curve[idx0];
+  const b = curve[idx1];
   return {
-    centerLat: blendedLat,
-    centerLng: blendedLng,
-    zoom: cumZoom,
+    centerLat: a.centerLat + (b.centerLat - a.centerLat) * frac,
+    centerLng: a.centerLng + (b.centerLng - a.centerLng) * frac,
+    zoom: a.zoom + (b.zoom - a.zoom) * frac,
   };
 }
 
@@ -837,15 +954,27 @@ export function renderRouteFrame(
 
   const sampled = sampleRouteAtProgress(points, progress, config.pacingMode);
 
-  // 3. Subtle upcoming route preview line (on ground plane Z = 0)
+  // 3. Subtle upcoming route preview line (on ground plane Z = 0, stride-sampled for 1,000+ pts)
   if (points.length > 1) {
     ctx.save();
     ctx.beginPath();
-    points.forEach((p, idx) => {
+    const previewStride = points.length > 1000 ? Math.ceil(points.length / 900) : 1;
+    let started = false;
+    for (let i = 0; i < points.length; i += previewStride) {
+      const p = points[i];
       const pt = projectPoint(p.lat, p.lng, camera, projector, 0);
-      if (idx === 0) ctx.moveTo(pt.x, pt.y);
-      else ctx.lineTo(pt.x, pt.y);
-    });
+      if (!started) {
+        ctx.moveTo(pt.x, pt.y);
+        started = true;
+      } else {
+        ctx.lineTo(pt.x, pt.y);
+      }
+    }
+    if ((points.length - 1) % previewStride !== 0) {
+      const last = points[points.length - 1];
+      const pt = projectPoint(last.lat, last.lng, camera, projector, 0);
+      ctx.lineTo(pt.x, pt.y);
+    }
     ctx.strokeStyle = style.isDark ? 'rgba(245, 243, 238, 0.16)' : 'rgba(24, 23, 21, 0.14)';
     ctx.lineWidth = Math.max(1.5, config.lineWidth * 0.55 * scaleUnit);
     ctx.lineCap = 'round';
@@ -854,72 +983,116 @@ export function renderRouteFrame(
     ctx.restore();
   }
 
-  // 4. Completed route trail: ground shadow for flights + elevated 3D parabolic arc for plane legs
+  // 4. Completed route trail: batched ground polylines for high FPS + elevated 3D parabolic arcs for planes
   if (points.length > 1 && progress > 0) {
-    const drawSegment = (
-      aLat: number,
-      aLng: number,
-      aAlt: number,
-      bLat: number,
-      bLng: number,
-      bAlt: number,
-      isPlane: boolean,
-      isGlowPass: boolean,
-      asShadow = false
-    ) => {
-      const altA = asShadow ? 0 : aAlt * peakAltPx;
-      const altB = asShadow ? 0 : bAlt * peakAltPx;
-      const pa = projectPoint(aLat, aLng, camera, projector, altA);
-      const pb = projectPoint(bLat, bLng, camera, projector, altB);
-      ctx.beginPath();
-      ctx.moveTo(pa.x, pa.y);
-      ctx.lineTo(pb.x, pb.y);
-      if (asShadow) {
+    const drawTrailPass = (isGlowPass: boolean, shadowOnly = false) => {
+      const maxIdx = Math.min(points.length - 1, sampled.pointIndex);
+      const baseWidth = (isGlowPass ? config.lineWidth * 2.5 : config.lineWidth) * scaleUnit;
+      const trailColor = isGlowPass ? `${config.lineColor}40` : config.lineColor;
+
+      if (shadowOnly) {
         ctx.setLineDash([6 * scaleUnit, 7 * scaleUnit]);
         ctx.lineWidth = Math.max(1.5, config.lineWidth * 0.72 * scaleUnit);
         ctx.strokeStyle = style.isDark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(18, 20, 24, 0.24)';
-      } else {
-        ctx.setLineDash(isPlane ? [8 * scaleUnit, 7 * scaleUnit] : []);
-        const depthScale = (pa.scale + pb.scale) * 0.5;
-        ctx.lineWidth = (isGlowPass ? config.lineWidth * 2.5 : config.lineWidth) * scaleUnit * Math.max(0.65, Math.min(1.25, depthScale));
-        ctx.strokeStyle = isGlowPass ? `${config.lineColor}40` : config.lineColor;
-      }
-      ctx.lineCap = 'round';
-      ctx.stroke();
-    };
+        ctx.lineCap = 'round';
 
-    const drawTrailPass = (isGlowPass: boolean, shadowOnly = false) => {
-      for (let i = 1; i <= sampled.pointIndex; i++) {
+        for (let i = 1; i <= maxIdx; i++) {
+          const a = points[i - 1];
+          const b = points[i];
+          if (b.mode !== 'plane') continue;
+          const pa = projectPoint(a.lat, a.lng, camera, projector, 0);
+          const pb = projectPoint(b.lat, b.lng, camera, projector, 0);
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+        if (sampled.mode === 'plane') {
+          const lastPt = points[maxIdx];
+          const pa = projectPoint(lastPt.lat, lastPt.lng, camera, projector, 0);
+          const pb = projectPoint(sampled.lat, sampled.lng, camera, projector, 0);
+          ctx.beginPath();
+          ctx.moveTo(pa.x, pa.y);
+          ctx.lineTo(pb.x, pb.y);
+          ctx.stroke();
+        }
+        return;
+      }
+
+      // Batch contiguous ground segments into a single polyline stroke for 3,000+ point performance
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = trailColor;
+
+      let groundOpen = false;
+      const flushGround = () => {
+        if (!groundOpen) return;
+        ctx.stroke();
+        groundOpen = false;
+      };
+
+      const strokePlaneSeg = (
+        aLat: number,
+        aLng: number,
+        aAlt: number,
+        bLat: number,
+        bLng: number,
+        bAlt: number
+      ) => {
+        const pa = projectPoint(aLat, aLng, camera, projector, aAlt * peakAltPx);
+        const pb = projectPoint(bLat, bLng, camera, projector, bAlt * peakAltPx);
+        const depthScale = (pa.scale + pb.scale) * 0.5;
+        ctx.beginPath();
+        ctx.setLineDash([8 * scaleUnit, 7 * scaleUnit]);
+        ctx.lineWidth = baseWidth * Math.max(0.65, Math.min(1.25, depthScale));
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+        ctx.stroke();
+      };
+
+      for (let i = 1; i <= maxIdx; i++) {
         const a = points[i - 1];
         const b = points[i];
-        const isPlane = b.mode === 'plane';
-        if (shadowOnly && !isPlane) continue;
-        drawSegment(
-          a.lat,
-          a.lng,
-          a.altitudeNorm ?? 0,
-          b.lat,
-          b.lng,
-          b.altitudeNorm ?? 0,
-          isPlane,
-          isGlowPass,
-          shadowOnly
-        );
+        if (b.mode === 'plane') {
+          flushGround();
+          strokePlaneSeg(a.lat, a.lng, a.altitudeNorm ?? 0, b.lat, b.lng, b.altitudeNorm ?? 0);
+        } else {
+          if (!groundOpen) {
+            const pa = projectPoint(a.lat, a.lng, camera, projector, 0);
+            ctx.beginPath();
+            ctx.setLineDash([]);
+            ctx.lineWidth = baseWidth;
+            ctx.moveTo(pa.x, pa.y);
+            groundOpen = true;
+          }
+          const pb = projectPoint(b.lat, b.lng, camera, projector, 0);
+          ctx.lineTo(pb.x, pb.y);
+        }
       }
-      const lastPt = points[sampled.pointIndex];
-      const isPlane = sampled.mode === 'plane';
-      if (!shadowOnly || isPlane) {
-        drawSegment(
+
+      const lastPt = points[maxIdx];
+      if (sampled.mode === 'plane') {
+        flushGround();
+        strokePlaneSeg(
           lastPt.lat,
           lastPt.lng,
           lastPt.altitudeNorm ?? 0,
           sampled.lat,
           sampled.lng,
-          sampled.altitudeNorm,
-          isPlane,
-          isGlowPass,
-          shadowOnly
+          sampled.altitudeNorm
         );
+      } else {
+        if (!groundOpen) {
+          const pa = projectPoint(lastPt.lat, lastPt.lng, camera, projector, 0);
+          ctx.beginPath();
+          ctx.setLineDash([]);
+          ctx.lineWidth = baseWidth;
+          ctx.moveTo(pa.x, pa.y);
+          groundOpen = true;
+        }
+        const pb = projectPoint(sampled.lat, sampled.lng, camera, projector, 0);
+        ctx.lineTo(pb.x, pb.y);
+        flushGround();
       }
     };
 
@@ -941,7 +1114,17 @@ export function renderRouteFrame(
     const fontSize = Math.round(13 * scaleUnit);
     ctx.font = `600 ${fontSize}px Manrope, -apple-system, sans-serif`;
 
-    const labeledPoints = points.filter((p) => Boolean(p.label));
+    const labeledPoints = points
+      .filter((p) => Boolean(p.label))
+      .sort((a, b) => {
+        const aIsEnd = a === points[0] || a === points[points.length - 1] ? 1 : 0;
+        const bIsEnd = b === points[0] || b === points[points.length - 1] ? 1 : 0;
+        if (aIsEnd !== bIsEnd) return bIsEnd - aIsEnd;
+        const aVisit = a.isVisit ? 1 : 0;
+        const bVisit = b.isVisit ? 1 : 0;
+        if (aVisit !== bVisit) return bVisit - aVisit;
+        return (b.dwellMinutes ?? 0) - (a.dwellMinutes ?? 0);
+      });
     for (const stop of labeledPoints) {
       const groundPos = projectPoint(stop.lat, stop.lng, camera, projector, 0);
       if (groundPos.x < -30 || groundPos.x > width + 30 || groundPos.y < -30 || groundPos.y > height + 30) continue;
@@ -1038,10 +1221,10 @@ export function renderRouteFrame(
     drawTransportMarker(ctx, markerPos.x, markerPos.y, sampled.bearingDeg, markerMode, config.lineColor, scaleUnit);
   }
 
-  // End-of-recap transition factor (darkens map & unveils centered stats island)
+  // End-of-recap transition factor (darkens map & unveils centered stats island after full overview lands)
   const endT =
-    config.showEndCard && points.length >= 2 && progress >= 0.86
-      ? easeInOutCubic(Math.max(0, Math.min(1, (progress - 0.86) / 0.11)))
+    config.showEndCard && points.length >= 2 && progress >= 0.88
+      ? easeInOutCubic(Math.max(0, Math.min(1, (progress - 0.88) / 0.1)))
       : 0;
 
   // 7. Editorial floating HUD card (gracefully fades out as the centered island appears)
@@ -1112,7 +1295,7 @@ export function renderRouteFrame(
 
   // 8. Darkened map backdrop + Centered floating Recap Stats Island
   if (endT > 0) {
-    const stats = computeRecapStats(points);
+    const stats = getCachedRecapStats(points);
 
     // Full-canvas dark scrim
     ctx.save();
