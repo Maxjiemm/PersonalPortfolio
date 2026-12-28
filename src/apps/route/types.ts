@@ -4,7 +4,7 @@ export type MapStyleId = 'voyager' | 'atlas' | 'dark' | 'light' | 'satellite';
 
 export type AspectFormatId = '9:16' | '4:5' | '1:1' | '16:9';
 
-export type CameraMode = 'cinematic' | 'follow' | 'overview';
+export type CameraMode = 'recap' | 'cinematic' | 'follow' | 'overview';
 
 export type RouteFilterMode = 'all' | 'recap';
 
@@ -17,6 +17,8 @@ export interface RecapStats {
   activeDays: number;
   tripCount: number;
   farthestKm: number;
+  farthestCity?: string;
+  citiesVisited: number;
   topModes: Array<{ mode: TransportMode; km: number }>;
 }
 

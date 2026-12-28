@@ -130,7 +130,7 @@ export async function exportRouteVideo(
   recorder.start(250);
 
   const moveDurationMs = Math.max(2000, config.durationSec * 1000);
-  const holdDurationMs = config.showEndCard ? 1600 : 800; // Settle cleanly on the ending frame / recap card
+  const holdDurationMs = config.showEndCard ? 2400 : 800; // Settle cleanly on the ending frame / recap island
   const totalDurationMs = moveDurationMs + holdDurationMs;
   const startedAt = performance.now();
 

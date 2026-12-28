@@ -384,7 +384,7 @@ export default function RouteStudioApp() {
       ...prev,
       tripTitle: yearDemo.title,
       pacingMode: 'calendar',
-      cameraMode: 'overview',
+      cameraMode: 'recap',
       showEndCard: true,
     }));
     setProgress(0);
@@ -403,7 +403,13 @@ export default function RouteStudioApp() {
     setDateEnd(`${yStr}-${mStr}-${String(lastDay).padStart(2, '0')}`);
     setSourceMode('file');
     const label = parsedTrack.availableMonths.find((m) => m.key === monthKey)?.label || monthKey;
-    setConfig((prev) => ({ ...prev, tripTitle: `${label} Recap`, pacingMode: 'calendar' }));
+    setConfig((prev) => ({
+      ...prev,
+      tripTitle: `${label} Recap`,
+      pacingMode: 'calendar',
+      cameraMode: 'recap',
+      showEndCard: true,
+    }));
     setProgress(0);
   };
 
@@ -418,7 +424,7 @@ export default function RouteStudioApp() {
       ...prev,
       tripTitle: `${year} Travel Recap`,
       pacingMode: 'calendar',
-      cameraMode: 'overview',
+      cameraMode: 'recap',
       showEndCard: true,
     }));
     setProgress(0);
@@ -1267,9 +1273,10 @@ export default function RouteStudioApp() {
                   <p className="text-xs font-medium text-[#181715] dark:text-[#F5F3EE]">
                     Camera Movement
                   </p>
-                  <div className="mt-2 grid grid-cols-3 gap-1.5">
+                  <div className="mt-2 grid grid-cols-2 gap-1.5">
                     {(
                       [
+                        { id: 'recap', label: 'Recap Zoom' },
                         { id: 'cinematic', label: 'Cinematic' },
                         { id: 'follow', label: 'Follow' },
                         { id: 'overview', label: 'Overview' },
@@ -1474,7 +1481,7 @@ export default function RouteStudioApp() {
                       { key: 'showHud', label: 'Title & stats HUD' },
                       { key: 'showDate', label: 'Show date in HUD' },
                       { key: 'showDistance', label: 'Show distance (km)' },
-                      { key: 'showEndCard', label: 'End recap summary card' },
+                      { key: 'showEndCard', label: 'End recap stats island' },
                     ] as const
                   ).map(({ key, label }) => (
                     <label

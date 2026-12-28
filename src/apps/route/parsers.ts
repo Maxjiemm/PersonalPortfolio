@@ -935,20 +935,36 @@ export function buildRouteFromManualStops(
 
 export function computeRecapStats(points: RoutePoint[]): RecapStats {
   if (points.length === 0) {
-    return { totalKm: 0, activeDays: 0, tripCount: 0, farthestKm: 0, topModes: [] };
+    return {
+      totalKm: 0,
+      activeDays: 0,
+      tripCount: 0,
+      farthestKm: 0,
+      citiesVisited: 0,
+      topModes: [],
+    };
   }
 
   const origin = points[0];
   const daySet = new Set<string>();
+  const citySet = new Set<string>();
   const modeKm = new Map<TransportMode, number>();
   let farthestKm = 0;
+  let farthestPt = origin;
   let tripCount = 1;
 
   for (let i = 0; i < points.length; i++) {
     const pt = points[i];
     daySet.add(toIsoDay(pt.timeMs));
+    if (pt.label && pt.isVisit !== false && !isGenericVisitLabel(pt.label)) {
+      citySet.add(pt.label.trim().toLowerCase());
+    }
+
     const fromOrigin = haversineKm(origin, pt);
-    if (fromOrigin > farthestKm) farthestKm = fromOrigin;
+    if (fromOrigin > farthestKm) {
+      farthestKm = fromOrigin;
+      farthestPt = pt;
+    }
 
     if (i > 0) {
       const prev = points[i - 1];
@@ -959,6 +975,24 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
       const gapHours = (pt.timeMs - prev.timeMs) / (1000 * 60 * 60);
       if (gapHours >= 48) {
         tripCount += 1;
+      }
+    }
+  }
+
+  let farthestCity: string | undefined;
+  if (farthestPt.label && !isGenericVisitLabel(farthestPt.label)) {
+    farthestCity = farthestPt.label.trim();
+  } else {
+    farthestCity = matchExactVisitedCity(farthestPt.lat, farthestPt.lng);
+    if (!farthestCity) {
+      let bestDist = 60;
+      for (const p of points) {
+        if (!p.label || isGenericVisitLabel(p.label)) continue;
+        const d = haversineKm(farthestPt, p);
+        if (d <= bestDist) {
+          bestDist = d;
+          farthestCity = p.label.trim();
+        }
       }
     }
   }
@@ -974,6 +1008,8 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
     activeDays: daySet.size,
     tripCount,
     farthestKm: Math.round(farthestKm),
+    farthestCity,
+    citiesVisited: citySet.size,
     topModes,
   };
 }

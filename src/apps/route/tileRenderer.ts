@@ -223,6 +223,35 @@ function getMapBufferCanvas(w: number, h: number): HTMLCanvasElement {
   return mapBufferCanvas;
 }
 
+function computeBoundsCamera(
+  minLat: number,
+  maxLat: number,
+  minLng: number,
+  maxLng: number,
+  width: number,
+  height: number,
+  padFactorX = 0.14,
+  padFactorY = 0.18
+): CameraState {
+  const padX = Math.max(48, width * padFactorX);
+  const padY = Math.max(72, height * padFactorY);
+  const availW = Math.max(120, width - padX * 2);
+  const availH = Math.max(120, height - padY * 2);
+
+  // Measure at zoom 0 and solve exact fitting zoom
+  const nw = latLngToWorldPx(maxLat, minLng, 0);
+  const se = latLngToWorldPx(minLat, maxLng, 0);
+  const spanX = Math.max(1e-4, Math.abs(se.x - nw.x));
+  const spanY = Math.max(1e-4, Math.abs(se.y - nw.y));
+  const zoomX = Math.log2(availW / spanX);
+  const zoomY = Math.log2(availH / spanY);
+  const zoom = Math.max(1.6, Math.min(13.5, Math.min(zoomX, zoomY)));
+
+  const centerWorld = { x: (nw.x + se.x) / 2, y: (nw.y + se.y) / 2 };
+  const center = worldPxToLatLng(centerWorld.x, centerWorld.y, 0);
+  return { centerLat: center.lat, centerLng: center.lng, zoom };
+}
+
 function computeOverviewCamera(
   points: RoutePoint[],
   width: number,
@@ -246,23 +275,108 @@ function computeOverviewCamera(
     if (p.lng > maxLng) maxLng = p.lng;
   }
 
-  const padX = Math.max(48, width * 0.14);
-  const padY = Math.max(72, height * 0.18);
-  const availW = Math.max(120, width - padX * 2);
-  const availH = Math.max(120, height - padY * 2);
+  return computeBoundsCamera(minLat, maxLat, minLng, maxLng, width, height, 0.14, 0.18);
+}
 
-  // Measure at zoom 0 and solve exact fitting zoom
-  const nw = latLngToWorldPx(maxLat, minLng, 0);
-  const se = latLngToWorldPx(minLat, maxLng, 0);
-  const spanX = Math.max(1e-4, Math.abs(se.x - nw.x));
-  const spanY = Math.max(1e-4, Math.abs(se.y - nw.y));
-  const zoomX = Math.log2(availW / spanX);
-  const zoomY = Math.log2(availH / spanY);
-  const zoom = Math.max(1.6, Math.min(13.5, Math.min(zoomX, zoomY)));
+function cumulativeBoundsCameraAt(
+  points: RoutePoint[],
+  progress: number,
+  width: number,
+  height: number,
+  config: AnimationConfig,
+  overviewZoom: number,
+  maxStyleZoom: number
+): CameraState {
+  const clamped = Math.max(0, Math.min(1, progress));
+  const sampled = sampleRouteAtProgress(points, clamped, config.pacingMode);
+  let minLat = sampled.lat;
+  let maxLat = sampled.lat;
+  let minLng = sampled.lng;
+  let maxLng = sampled.lng;
+  for (let i = 0; i <= sampled.pointIndex; i++) {
+    const p = points[i];
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
+  }
 
-  const centerWorld = { x: (nw.x + se.x) / 2, y: (nw.y + se.y) / 2 };
-  const center = worldPxToLatLng(centerWorld.x, centerWorld.y, 0);
-  return { centerLat: center.lat, centerLng: center.lng, zoom };
+  const startZoom = Math.max(overviewZoom, Math.min(maxStyleZoom, config.followZoom, 9.5));
+  const boundsCam = computeBoundsCamera(minLat, maxLat, minLng, maxLng, width, height, 0.16, 0.2);
+  // Keep initial moments framed comfortably zoomed in rather than jumping to 13.5
+  const latSpan = maxLat - minLat;
+  const lngSpan = maxLng - minLng;
+  if (latSpan < 0.08 && lngSpan < 0.08) {
+    return { centerLat: sampled.lat, centerLng: sampled.lng, zoom: startZoom };
+  }
+  return {
+    centerLat: boundsCam.centerLat,
+    centerLng: boundsCam.centerLng,
+    zoom: Math.max(overviewZoom, Math.min(startZoom, boundsCam.zoom)),
+  };
+}
+
+function computeRecapCamera(
+  points: RoutePoint[],
+  progress: number,
+  width: number,
+  height: number,
+  config: AnimationConfig
+): CameraState {
+  const overview = computeOverviewCamera(points, width, height);
+  if (points.length < 2) return overview;
+
+  const maxStyleZoom = MAP_STYLES[config.mapStyle].maxZoom;
+  const offsets = [-0.07, -0.035, 0, 0.035, 0.07];
+  const weights = [0.12, 0.22, 0.32, 0.22, 0.12];
+
+  let lat = 0;
+  let lng = 0;
+  let zoom = 0;
+  let totalW = 0;
+  for (let i = 0; i < offsets.length; i++) {
+    const p = Math.max(0, Math.min(1, progress + offsets[i]));
+    const cam = cumulativeBoundsCameraAt(
+      points,
+      p,
+      width,
+      height,
+      config,
+      overview.zoom,
+      maxStyleZoom
+    );
+    lat += cam.centerLat * weights[i];
+    lng += cam.centerLng * weights[i];
+    zoom += cam.zoom * weights[i];
+    totalW += weights[i];
+  }
+
+  const cumLat = lat / totalW;
+  const cumLng = lng / totalW;
+  const cumZoom = Math.max(overview.zoom, zoom / totalW);
+
+  // Gently blend toward the moving traveler early on, then favor the full expanding reach
+  const followPos = smoothFollowCenter(points, progress, config.pacingMode);
+  const followBlend = 0.24 * (1 - Math.max(0, Math.min(1, progress)) * 0.65);
+  const blendedLat = cumLat + (followPos.lat - cumLat) * followBlend;
+  const blendedLng = cumLng + (followPos.lng - cumLng) * followBlend;
+
+  // Ease smoothly into the full overview (origin → furthest traveled city) over the final 18%
+  const settleStart = 0.82;
+  if (progress >= settleStart) {
+    const t = easeInOutCubic(Math.min(1, (progress - settleStart) / (1 - settleStart)));
+    return {
+      centerLat: blendedLat + (overview.centerLat - blendedLat) * t,
+      centerLng: blendedLng + (overview.centerLng - blendedLng) * t,
+      zoom: cumZoom + (overview.zoom - cumZoom) * t,
+    };
+  }
+
+  return {
+    centerLat: blendedLat,
+    centerLng: blendedLng,
+    zoom: cumZoom,
+  };
 }
 
 function smoothFollowCenter(
@@ -299,6 +413,10 @@ export function computeCameraState(
   const overview = computeOverviewCamera(points, width, height);
   if (config.cameraMode === 'overview' || points.length < 2) {
     return overview;
+  }
+
+  if (config.cameraMode === 'recap') {
+    return computeRecapCamera(points, progress, width, height, config);
   }
 
   const followPos = smoothFollowCenter(points, progress, config.pacingMode);
@@ -920,8 +1038,14 @@ export function renderRouteFrame(
     drawTransportMarker(ctx, markerPos.x, markerPos.y, sampled.bearingDeg, markerMode, config.lineColor, scaleUnit);
   }
 
-  // 7. Editorial floating HUD card
-  if (config.showHud) {
+  // End-of-recap transition factor (darkens map & unveils centered stats island)
+  const endT =
+    config.showEndCard && points.length >= 2 && progress >= 0.86
+      ? easeInOutCubic(Math.max(0, Math.min(1, (progress - 0.86) / 0.11)))
+      : 0;
+
+  // 7. Editorial floating HUD card (gracefully fades out as the centered island appears)
+  if (config.showHud && endT < 0.99) {
     const pad = Math.round(22 * scaleUnit);
     const titleText = config.tripTitle.trim();
     const showDate = config.showDate && Number.isFinite(sampled.timeMs);
@@ -960,6 +1084,7 @@ export function renderRouteFrame(
         cardPadY * 2 + (titleText ? 26 * scaleUnit : 0) + (metaLine ? 18 * scaleUnit : 0) + (titleText && metaLine ? 6 * scaleUnit : 0);
 
       ctx.save();
+      ctx.globalAlpha = 1 - endT;
       ctx.fillStyle = style.isDark ? 'rgba(11, 11, 12, 0.78)' : 'rgba(250, 248, 245, 0.88)';
       drawRoundedRect(ctx, pad, pad, cardW, cardH, 12 * scaleUnit);
       ctx.fill();
@@ -985,52 +1110,143 @@ export function renderRouteFrame(
     }
   }
 
-  // 8. Smooth end-of-video Recap Summary Card
-  if (config.showEndCard && points.length >= 2 && progress >= 0.88) {
-    const alpha = Math.max(0, Math.min(1, (progress - 0.88) / 0.1));
+  // 8. Darkened map backdrop + Centered floating Recap Stats Island
+  if (endT > 0) {
     const stats = computeRecapStats(points);
-    const pad = Math.round(22 * scaleUnit);
-    const cardW = Math.min(width - pad * 2, Math.round(420 * scaleUnit));
-    const cardH = Math.round(112 * scaleUnit);
-    const cardX = (width - cardW) / 2;
-    const cardY = height - cardH - Math.round(28 * scaleUnit);
+
+    // Full-canvas dark scrim
+    ctx.save();
+    ctx.fillStyle = `rgba(8, 9, 12, ${(0.56 * endT).toFixed(3)})`;
+    ctx.fillRect(0, 0, width, height);
+
+    // Soft radial vignette framing the center island
+    const vig = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.2,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.78
+    );
+    vig.addColorStop(0, 'rgba(8, 9, 12, 0)');
+    vig.addColorStop(1, `rgba(4, 5, 8, ${(0.32 * endT).toFixed(3)})`);
+    ctx.fillStyle = vig;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+
+    // Island geometry with gentle slide-up + scale-in
+    const cardW = Math.min(width - Math.round(44 * scaleUnit), Math.round(440 * scaleUnit));
+    const cardH = Math.round((stats.topModes.length > 0 ? 310 : 272) * scaleUnit);
+    const offsetY = (1 - endT) * 20 * scaleUnit;
+    const cardScale = 0.95 + 0.05 * endT;
+
+    const spanDays =
+      points.length > 1
+        ? (points[points.length - 1].timeMs - points[0].timeMs) / (1000 * 60 * 60 * 24)
+        : 0;
+    const fmtDate = (ms: number) =>
+      spanDays > 45 || config.pacingMode === 'calendar'
+        ? new Date(ms).toLocaleDateString('en-GB', { month: 'short', year: 'numeric' })
+        : new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+    const rangeLabel = `${fmtDate(points[0].timeMs)} — ${fmtDate(points[points.length - 1].timeMs)}`;
+    const islandTitle = config.tripTitle.trim() || 'Travel Recap';
 
     ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = style.isDark ? 'rgba(11, 11, 12, 0.86)' : 'rgba(250, 248, 245, 0.94)';
-    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, 14 * scaleUnit);
+    ctx.globalAlpha = endT;
+    ctx.translate(width / 2, height / 2 + offsetY);
+    ctx.scale(cardScale, cardScale);
+
+    const x0 = -cardW / 2;
+    const y0 = -cardH / 2;
+
+    // Soft elevated shadow
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.48)';
+    ctx.shadowBlur = 36 * scaleUnit;
+    ctx.shadowOffsetY = 14 * scaleUnit;
+    ctx.fillStyle = 'rgba(14, 15, 18, 0.88)';
+    drawRoundedRect(ctx, x0, y0, cardW, cardH, 22 * scaleUnit);
     ctx.fill();
-    ctx.strokeStyle = style.isDark ? 'rgba(245, 243, 238, 0.16)' : 'rgba(24, 23, 21, 0.12)';
+
+    // Clear shadow for crisp hairline border & typography
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.shadowOffsetY = 0;
+    ctx.strokeStyle = 'rgba(245, 243, 238, 0.16)';
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    const cols = [
-      { value: `${stats.totalKm.toLocaleString()} km`, label: 'Distance' },
-      { value: `${stats.activeDays}`, label: stats.activeDays === 1 ? 'Day' : 'Days' },
-      { value: `${stats.farthestKm.toLocaleString()} km`, label: 'Farthest' },
-    ];
-    const colW = cardW / cols.length;
-    ctx.textAlign = 'center';
-    cols.forEach((col, idx) => {
-      const cx = cardX + colW * (idx + 0.5);
-      ctx.font = `600 ${Math.round(22 * scaleUnit)}px "JetBrains Mono", monospace`;
-      ctx.fillStyle = style.isDark ? '#F5F3EE' : '#181715';
-      ctx.textBaseline = 'top';
-      ctx.fillText(col.value, cx, cardY + Math.round(20 * scaleUnit));
+    // Short centered route-color accent bar near top edge
+    const barW = 36 * scaleUnit;
+    const barH = 3 * scaleUnit;
+    ctx.fillStyle = config.lineColor;
+    drawRoundedRect(ctx, -barW / 2, y0 + 20 * scaleUnit, barW, barH, barH / 2);
+    ctx.fill();
 
-      ctx.font = `500 ${Math.round(11 * scaleUnit)}px Manrope, sans-serif`;
-      ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.62)' : 'rgba(24, 23, 21, 0.58)';
-      ctx.fillText(col.label.toUpperCase(), cx, cardY + Math.round(48 * scaleUnit));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+
+    // Title
+    ctx.font = `500 ${Math.round(28 * scaleUnit)}px "Cormorant Garamond", Georgia, serif`;
+    ctx.fillStyle = '#F5F3EE';
+    ctx.fillText(islandTitle, 0, y0 + 36 * scaleUnit, cardW - 44 * scaleUnit);
+
+    // Date range subtitle
+    ctx.font = `500 ${Math.round(12 * scaleUnit)}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = 'rgba(245, 243, 238, 0.58)';
+    ctx.fillText(rangeLabel, 0, y0 + 71 * scaleUnit, cardW - 44 * scaleUnit);
+
+    // Hero Total Distance
+    ctx.font = `600 ${Math.round(36 * scaleUnit)}px "JetBrains Mono", monospace`;
+    ctx.fillStyle = '#F5F3EE';
+    ctx.fillText(`${stats.totalKm.toLocaleString()} km`, 0, y0 + 104 * scaleUnit, cardW - 40 * scaleUnit);
+
+    ctx.font = `500 ${Math.round(10 * scaleUnit)}px Manrope, sans-serif`;
+    ctx.fillStyle = 'rgba(245, 243, 238, 0.52)';
+    ctx.fillText('TOTAL DISTANCE', 0, y0 + 148 * scaleUnit);
+
+    // Hairline divider
+    const divY = y0 + 174 * scaleUnit;
+    ctx.beginPath();
+    ctx.moveTo(x0 + 28 * scaleUnit, divY);
+    ctx.lineTo(x0 + cardW - 28 * scaleUnit, divY);
+    ctx.strokeStyle = 'rgba(245, 243, 238, 0.12)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 3-Column Stats Grid
+    const cols = [
+      { value: `${stats.activeDays}`, label: stats.activeDays === 1 ? 'DAY' : 'DAYS' },
+      {
+        value: `${stats.citiesVisited > 0 ? stats.citiesVisited : stats.tripCount}`,
+        label: stats.citiesVisited > 0 ? (stats.citiesVisited === 1 ? 'CITY' : 'CITIES') : stats.tripCount === 1 ? 'TRIP' : 'TRIPS',
+      },
+      {
+        value: `${stats.farthestKm.toLocaleString()} km`,
+        label: stats.farthestCity ? stats.farthestCity.toUpperCase().slice(0, 16) : 'FARTHEST',
+      },
+    ];
+    const colW = (cardW - 32 * scaleUnit) / cols.length;
+    cols.forEach((col, idx) => {
+      const cx = x0 + 16 * scaleUnit + colW * (idx + 0.5);
+      ctx.font = `600 ${Math.round(19 * scaleUnit)}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = '#F5F3EE';
+      ctx.fillText(col.value, cx, divY + 18 * scaleUnit, colW - 8 * scaleUnit);
+
+      ctx.font = `500 ${Math.round(10 * scaleUnit)}px Manrope, sans-serif`;
+      ctx.fillStyle = 'rgba(245, 243, 238, 0.56)';
+      ctx.fillText(col.label, cx, divY + 46 * scaleUnit, colW - 8 * scaleUnit);
     });
 
+    // Bottom Transport Mode Breakdown
     if (stats.topModes.length > 0) {
       const modeLine = stats.topModes
         .map((m) => `${TRANSPORT_LABELS[m.mode]} · ${m.km.toLocaleString()} km`)
         .join('   •   ');
       ctx.font = `500 ${Math.round(11 * scaleUnit)}px "JetBrains Mono", monospace`;
       ctx.fillStyle = config.lineColor;
-      ctx.fillText(modeLine, width / 2, cardY + Math.round(78 * scaleUnit), cardW - 24 * scaleUnit);
+      ctx.fillText(modeLine, 0, divY + 86 * scaleUnit, cardW - 36 * scaleUnit);
     }
+
     ctx.restore();
   }
 
