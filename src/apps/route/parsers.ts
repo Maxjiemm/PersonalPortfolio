@@ -2,6 +2,7 @@ import {
   coordCacheKey,
   findBigCitiesAlongLeg,
   isGenericVisitLabel,
+  matchCountryForCity,
   matchExactVisitedCity,
 } from './cityLookup';
 import type {
@@ -941,6 +942,7 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
       tripCount: 0,
       farthestKm: 0,
       citiesVisited: 0,
+      countriesVisited: 0,
       topModes: [],
     };
   }
@@ -948,6 +950,7 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
   const origin = points[0];
   const daySet = new Set<string>();
   const citySet = new Set<string>();
+  const countrySet = new Set<string>();
   const modeKm = new Map<TransportMode, number>();
   let farthestKm = 0;
   let farthestPt = origin;
@@ -958,6 +961,10 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
     daySet.add(toIsoDay(pt.timeMs));
     if (pt.label && pt.isVisit !== false && !isGenericVisitLabel(pt.label)) {
       citySet.add(pt.label.trim().toLowerCase());
+    }
+    if (pt.isVisit === true || Boolean(pt.label)) {
+      const country = matchCountryForCity(pt.label, pt.lat, pt.lng);
+      if (country) countrySet.add(country.toLowerCase());
     }
 
     const fromOrigin = haversineKm(origin, pt);
@@ -1010,6 +1017,7 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
     farthestKm: Math.round(farthestKm),
     farthestCity,
     citiesVisited: citySet.size,
+    countriesVisited: countrySet.size,
     topModes,
   };
 }

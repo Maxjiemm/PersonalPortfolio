@@ -1410,8 +1410,8 @@ export function renderRouteFrame(
         label: stats.citiesVisited > 0 ? (stats.citiesVisited === 1 ? 'CITY' : 'CITIES') : stats.tripCount === 1 ? 'TRIP' : 'TRIPS',
       },
       {
-        value: `${stats.farthestKm.toLocaleString()} km`,
-        label: stats.farthestCity ? stats.farthestCity.toUpperCase().slice(0, 16) : 'FARTHEST',
+        value: stats.countriesVisited > 0 ? `${stats.countriesVisited}` : '—',
+        label: stats.countriesVisited === 1 ? 'COUNTRY' : 'COUNTRIES',
       },
     ];
     const colW = (cardW - 32 * scaleUnit) / cols.length;
