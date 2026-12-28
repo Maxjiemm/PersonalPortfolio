@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { ArrowRight } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { LayoutGroup, motion, useReducedMotion } from 'motion/react';
+import { ArrowRight, RefreshCw } from 'lucide-react';
 import { fetchPortfolio } from '../lib/api';
 import { hasCategory, mergeUniqueCategories } from '../lib/categories';
 import type { PortfolioItem } from '../types';
@@ -28,6 +29,12 @@ function getTargetRowHeight(containerWidth: number): number {
   if (containerWidth < 1080) return 285;
   if (containerWidth < 1360) return 320;
   return 345;
+}
+
+function getInitialContainerWidth(): number {
+  if (typeof window === 'undefined') return 1216;
+  const horizontalPadding = window.innerWidth >= 640 ? 64 : 40;
+  return Math.max(280, Math.min(window.innerWidth, 1280) - horizontalPadding);
 }
 
 function getItemAspectRatio(item: PortfolioItem, ratioOverrides: Record<string, number>): number {
@@ -162,13 +169,18 @@ function PhotoCaption({ clientName, location }: { clientName: string; location: 
   if (!client && !loc) return null;
 
   return (
-    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] leading-tight text-[#6E685F] dark:text-[#9A958C]">
-      {client ? (
-        <span className="truncate text-[#181715]/80 dark:text-[#F5F3EE]/80">{client}</span>
-      ) : (
-        <span />
+    <div className="mt-2 flex items-baseline gap-1.5 pr-3 text-xs leading-snug text-[#6E685F] dark:text-[#9A958C]">
+      {client && (
+        <span className="truncate font-medium text-[#181715]/85 dark:text-[#F5F3EE]/85">
+          {client}
+        </span>
       )}
-      {loc && <span className="shrink-0 truncate max-w-[55%]">{loc}</span>}
+      {client && loc && (
+        <span aria-hidden="true" className="shrink-0 text-[#6E685F]/50 dark:text-[#9A958C]/50">
+          ·
+        </span>
+      )}
+      {loc && <span className="truncate">{loc}</span>}
     </div>
   );
 }
@@ -177,31 +189,47 @@ export function PortfolioPage() {
   const [items, setItems] = useState<PortfolioItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('All');
+  const [searchParams, setSearchParams] = useSearchParams();
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-  const [containerWidth, setContainerWidth] = useState<number>(0);
+  const [containerWidth, setContainerWidth] = useState<number>(getInitialContainerWidth);
   const [ratioOverrides, setRatioOverrides] = useState<Record<string, number>>({});
   const galleryRef = useRef<HTMLDivElement | null>(null);
-  const { nasOffline, retrying, retryKey, reportImageError, handleRetry } = useNasOfflineMonitor();
+  const photoButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const requestIdRef = useRef(0);
+  const prefersReducedMotion = useReducedMotion();
+  const { nasOffline, retrying, retryKey, lastFailedCheckAt, reportImageError, handleRetry } = useNasOfflineMonitor();
 
-  useEffect(() => {
-    let active = true;
+  const getPhotoOriginRect = useCallback(
+    (photoId: string) => photoButtonRefs.current[photoId]?.getBoundingClientRect() ?? null,
+    []
+  );
+
+  const loadPortfolio = useCallback(() => {
+    const reqId = ++requestIdRef.current;
+    setLoading(true);
+    setError('');
     fetchPortfolio()
       .then((data) => {
-        if (active) setItems(data);
+        if (requestIdRef.current === reqId) setItems(data);
       })
-      .catch((err) => {
-        if (active) setError(err instanceof Error ? err.message : 'Unable to load portfolio');
+      .catch(() => {
+        if (requestIdRef.current === reqId) {
+          setError('Unable to load the portfolio right now. Please try again in a moment.');
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (requestIdRef.current === reqId) setLoading(false);
       });
-    return () => {
-      active = false;
-    };
   }, []);
 
   useEffect(() => {
+    loadPortfolio();
+    return () => {
+      requestIdRef.current += 1;
+    };
+  }, [loadPortfolio]);
+
+  useLayoutEffect(() => {
     const el = galleryRef.current;
     if (!el) return;
 
@@ -234,6 +262,26 @@ export function PortfolioPage() {
     return ['All', ...unique];
   }, [items]);
 
+  const rawCategory = searchParams.get('category')?.trim() || 'All';
+  const selectedCategory = useMemo(() => {
+    if (!rawCategory || rawCategory.toLowerCase() === 'all') return 'All';
+    const exact = categories.find((c) => c.toLowerCase() === rawCategory.toLowerCase());
+    return exact ?? 'All';
+  }, [rawCategory, categories]);
+
+  const handleSelectCategory = useCallback(
+    (cat: string) => {
+      const next = new URLSearchParams(searchParams);
+      if (cat === 'All') {
+        next.delete('category');
+      } else {
+        next.set('category', cat);
+      }
+      setSearchParams(next);
+    },
+    [searchParams, setSearchParams]
+  );
+
   const filteredItems = useMemo(() => {
     const base =
       selectedCategory === 'All'
@@ -248,7 +296,7 @@ export function PortfolioPage() {
     });
   }, [items, selectedCategory]);
 
-  const effectiveWidth = containerWidth || 1200;
+  const effectiveWidth = containerWidth > 0 ? containerWidth : getInitialContainerWidth();
 
   const justifiedRows = useMemo(
     () => computeJustifiedRows(filteredItems, effectiveWidth, ratioOverrides, GALLERY_GAP),
@@ -258,13 +306,19 @@ export function PortfolioPage() {
   const lightboxPhotos: LightboxPhoto[] = useMemo(
     () =>
       filteredItems.map((item) => {
+        const title = item.title?.trim() || '';
         const client = item.clientName.trim();
         const loc = item.location.trim();
+        const primaryTitle = title || client || loc || 'max_with_a_camera';
+        const subtitleParts = [
+          client && client !== primaryTitle ? client : '',
+          loc && loc !== primaryTitle ? loc : '',
+        ].filter(Boolean);
         return {
           id: item.id,
           src: item.imageUrl,
-          title: client || loc || 'max_with_a_camera',
-          subtitle: client && loc ? loc : undefined,
+          title: primaryTitle,
+          subtitle: subtitleParts.length > 0 ? subtitleParts.join(' · ') : undefined,
         };
       }),
     [filteredItems]
@@ -272,57 +326,84 @@ export function PortfolioPage() {
 
   return (
     <div className="min-h-[calc(100vh-4rem)] pb-20">
-      <div className="mx-auto max-w-[1440px] px-4 pt-6 sm:px-6 sm:pt-8">
-        {/* Clean Category Filter Bar + Client Galleries Link */}
+      <div className="mx-auto max-w-7xl px-5 pt-6 sm:px-8 sm:pt-8">
+        <h1 className="sr-only">max_with_a_camera — Photography Portfolio</h1>
+        {/* Clean Category Filter Bar + Book a Shoot Link */}
         <div className="mb-6 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
           {categories.length > 1 ? (
-            <div
-              role="tablist"
-              aria-label="Filter portfolio by category"
-              className="flex flex-wrap items-center gap-1 rounded-lg bg-[#F3EFE9] p-1 dark:bg-[#141416]"
-            >
-              {categories.map((cat) => {
-                const active = selectedCategory === cat;
-                return (
-                  <button
-                    key={cat}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setSelectedCategory(cat)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      active
-                        ? 'bg-[#FAF8F5] text-[#181715] shadow-xs dark:bg-[#242429] dark:text-[#F5F3EE]'
-                        : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
-                    }`}
-                  >
-                    {cat}
-                  </button>
-                );
-              })}
-            </div>
+            <LayoutGroup id="portfolio-filters">
+              <div
+                role="group"
+                aria-label="Filter portfolio by category"
+                className="no-scrollbar flex max-w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-lg bg-[#F3EFE9] p-1 sm:flex-wrap dark:bg-[#141416]"
+              >
+                {categories.map((cat) => {
+                  const active = selectedCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => handleSelectCategory(cat)}
+                      className={`relative min-h-11 rounded-md px-3.5 py-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors sm:min-h-8 sm:px-3 sm:py-1.5 ${
+                        active
+                          ? 'text-[#181715] dark:text-[#F5F3EE]'
+                          : 'text-[#6E685F] hover:text-[#181715] dark:text-[#9A958C] dark:hover:text-[#F5F3EE]'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="portfolio-filter-pill"
+                          aria-hidden="true"
+                          transition={
+                            prefersReducedMotion
+                              ? { duration: 0.01 }
+                              : { duration: 0.28, ease: [0.16, 1, 0.3, 1] }
+                          }
+                          className="pointer-events-none absolute inset-0 rounded-md border border-[#E6E0D6] bg-[#FAF8F5] shadow-xs dark:border-[#34343B] dark:bg-[#242429]"
+                        />
+                      )}
+                      <span className="relative z-10">{cat}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </LayoutGroup>
           ) : (
             <span className="text-xs text-[#6E685F] dark:text-[#9A958C]">Selected Works</span>
           )}
 
-          <Link
-            to="/galleries"
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#181715] transition-opacity hover:opacity-70 whitespace-nowrap shrink-0 dark:text-[#F5F3EE]"
-          >
-            <span>Client Galleries</span>
-            <ArrowRight className="h-3.5 w-3.5" />
-          </Link>
-        </div>
-
-        {error && (
-          <div className="mb-8 border border-[#9F4A54]/30 bg-[#9F4A54]/5 p-5 text-sm text-[#8A2F3A] dark:text-[#E18993]">
-            {error}
+          <div className="flex items-center justify-between gap-4 sm:justify-end">
+            {!loading && !error && !nasOffline && items.length > 0 && (
+              <motion.span
+                key={filteredItems.length}
+                aria-live="polite"
+                initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -3 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                className="font-mono text-xs tabular-nums text-[#6E685F] dark:text-[#9A958C]"
+              >
+                {filteredItems.length} {filteredItems.length === 1 ? 'work' : 'works'}
+              </motion.span>
+            )}
+            <Link
+              to="/bookings"
+              className="inline-flex min-h-11 items-center gap-1.5 text-xs font-medium text-[#181715] transition-opacity hover:opacity-70 whitespace-nowrap shrink-0 sm:min-h-0 dark:text-[#F5F3EE]"
+            >
+              <span>Book a Shoot</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
           </div>
-        )}
+        </div>
 
         <div ref={galleryRef} className="w-full">
           {nasOffline && items.some((i) => !i.isSeeded) ? (
-            <NasOfflineBanner onRetry={handleRetry} retrying={retrying} />
+            <NasOfflineBanner
+              context="portfolio"
+              onRetry={handleRetry}
+              retrying={retrying}
+              lastCheckedAt={lastFailedCheckAt}
+            />
           ) : loading ? (
             <div className="space-y-1.5">
               <div className="flex gap-1.5">
@@ -336,6 +417,26 @@ export function PortfolioPage() {
                 <div className="hidden h-72 flex-[1.4] animate-pulse bg-[#EFEAE2] sm:block dark:bg-[#141416]" />
               </div>
             </div>
+          ) : error ? (
+            <div
+              role="alert"
+              className="border border-[#9F4A54]/30 bg-[#9F4A54]/5 px-6 py-16 text-center dark:border-[#E18993]/25 dark:bg-[#E18993]/5"
+            >
+              <p className="font-serif text-2xl font-normal text-[#181715] dark:text-[#F5F3EE]">
+                Unable to load portfolio
+              </p>
+              <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-[#8A2F3A] dark:text-[#E18993]">
+                {error}
+              </p>
+              <button
+                type="button"
+                onClick={loadPortfolio}
+                className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-[#181715] px-5 text-xs font-semibold text-[#FAF8F5] transition-colors hover:bg-[#312E2A] dark:bg-[#F5F3EE] dark:text-[#0B0B0C] dark:hover:bg-[#E2DFD7]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Try Again</span>
+              </button>
+            </div>
           ) : filteredItems.length === 0 ? (
             <div className="border border-[#E6E0D6] py-24 text-center dark:border-[#26262A]">
               <p className="font-serif text-2xl text-[#181715] dark:text-[#F5F3EE]">
@@ -344,7 +445,7 @@ export function PortfolioPage() {
               {selectedCategory !== 'All' && (
                 <button
                   type="button"
-                  onClick={() => setSelectedCategory('All')}
+                  onClick={() => handleSelectCategory('All')}
                   className="mt-3 text-xs font-medium text-[#181715] underline underline-offset-4 dark:text-[#F5F3EE]"
                 >
                   Show all work
@@ -353,59 +454,135 @@ export function PortfolioPage() {
             </div>
           ) : (
             /* Dynamic Justified Row Gallery */
-            <div key={`portfolio-rows-${retryKey}`} className="w-full">
-              {justifiedRows.map((row, rowIdx) => (
-                <div
-                  key={row.boxes.map((b) => b.item.id).join('_')}
-                  className="flex items-start"
-                  style={{
-                    gap: `${GALLERY_GAP}px`,
-                    marginBottom:
-                      rowIdx === justifiedRows.length - 1
-                        ? 0
-                        : `${row.hasCaption ? 16 : GALLERY_GAP}px`,
-                  }}
-                >
-                  {row.boxes.map(({ item, globalIndex, width, height }) => (
-                    <figure
-                      key={item.id}
-                      className="group shrink-0"
-                      style={{ width: `${width}px` }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setLightboxIndex(globalIndex)}
-                        style={{ width: `${width}px`, height: `${height}px` }}
-                        className="block overflow-hidden text-left focus-visible:outline-2"
-                      >
-                        <EditorialImage
-                          src={item.imageUrl}
-                          alt={item.clientName || item.location || 'Selected photograph'}
-                          loading={globalIndex < 6 ? 'eager' : 'lazy'}
-                          className="h-full w-full"
-                          imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.02]"
-                          onImageLoad={(natW, natH) =>
-                            handleImageNaturalSize(item.id, item.width, item.height, natW, natH)
+            <LayoutGroup id="portfolio-grid">
+              <div key={`portfolio-rows-${retryKey}`} className="portfolio-grid w-full">
+                {justifiedRows.map((row, rowIdx) => (
+                  <div
+                    key={`row-${rowIdx}`}
+                    className="flex items-start"
+                    style={{
+                      gap: `${GALLERY_GAP}px`,
+                      marginBottom:
+                        rowIdx === justifiedRows.length - 1
+                          ? 0
+                          : `${row.hasCaption ? 20 : GALLERY_GAP}px`,
+                    }}
+                  >
+                    {row.boxes.map(({ item, globalIndex, width, height }, boxIdx) => {
+                      const accessibleLabel =
+                        item.title?.trim() || item.clientName.trim() || item.location.trim() || 'photograph';
+                      const isAboveFold = globalIndex < 6;
+                      return (
+                        <motion.figure
+                          key={item.id}
+                          layout={!prefersReducedMotion}
+                          layoutId={prefersReducedMotion ? undefined : `portfolio-frame-${item.id}`}
+                          initial={
+                            prefersReducedMotion
+                              ? { opacity: 0 }
+                              : { opacity: 0, y: isAboveFold ? 12 : 14, clipPath: 'inset(0% 0% 4% 0%)' }
                           }
-                          onImageError={reportImageError}
-                        />
-                      </button>
-                      <figcaption>
-                        <PhotoCaption clientName={item.clientName} location={item.location} />
-                      </figcaption>
-                    </figure>
-                  ))}
-                </div>
-              ))}
-            </div>
+                          animate={
+                            isAboveFold
+                              ? { opacity: 1, y: 0, clipPath: 'inset(0% 0% 0% 0%)' }
+                              : undefined
+                          }
+                          whileInView={
+                            isAboveFold
+                              ? undefined
+                              : { opacity: 1, y: 0, clipPath: 'inset(0% 0% 0% 0%)' }
+                          }
+                          viewport={isAboveFold ? undefined : { once: true, amount: 0.1 }}
+                          transition={{
+                            duration: prefersReducedMotion ? 0.18 : isAboveFold ? 0.42 : 0.44,
+                            delay: prefersReducedMotion
+                              ? 0
+                              : isAboveFold
+                                ? Math.min(globalIndex * 0.045, 0.22)
+                                : Math.min(boxIdx * 0.045, 0.18),
+                            ease: [0.16, 1, 0.3, 1],
+                            layout: { duration: 0.34, ease: [0.16, 1, 0.3, 1] },
+                          }}
+                          className="portfolio-card group shrink-0"
+                          style={{ width: `${width}px` }}
+                        >
+                          <button
+                            ref={(el) => {
+                              photoButtonRefs.current[item.id] = el;
+                            }}
+                            type="button"
+                            onClick={() => setLightboxIndex(globalIndex)}
+                            aria-label={`Open ${accessibleLabel} in lightbox (${globalIndex + 1} of ${filteredItems.length})`}
+                            style={{ width: `${width}px`, height: `${height}px` }}
+                            className="block overflow-hidden text-left focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2"
+                          >
+                            <EditorialImage
+                              src={item.imageUrl}
+                              alt={
+                                item.title?.trim() ||
+                                item.clientName.trim() ||
+                                item.location.trim() ||
+                                'Selected photograph'
+                              }
+                              loading={isAboveFold ? 'eager' : 'lazy'}
+                              className="h-full w-full"
+                              imgClassName="h-full w-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.025]"
+                              onImageLoad={(natW, natH) =>
+                                handleImageNaturalSize(item.id, item.width, item.height, natW, natH)
+                              }
+                              onImageError={reportImageError}
+                            />
+                          </button>
+                          <figcaption className="transition-colors duration-200">
+                            <PhotoCaption clientName={item.clientName} location={item.location} />
+                          </figcaption>
+                        </motion.figure>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </LayoutGroup>
           )}
         </div>
+
+        {!loading && !error && !nasOffline && filteredItems.length > 0 && (
+          <section
+            aria-label="Booking inquiry"
+            className="mt-16 flex flex-col items-start justify-between gap-5 border-t border-[#E6E0D6] pt-8 sm:flex-row sm:items-center dark:border-[#26262A]"
+          >
+            <div>
+              <p className="font-serif text-xl font-normal text-[#181715] sm:text-2xl dark:text-[#F5F3EE]">
+                Available for automotive, event, portrait &amp; travel shoots
+              </p>
+              <p className="mt-1 text-xs text-[#6E685F] dark:text-[#9A958C]">
+                Inquiries are handled directly by email — or open an active client proofing gallery.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              <Link
+                to="/bookings"
+                className="inline-flex h-10 items-center gap-2 rounded-lg bg-[#181715] px-5 text-xs font-semibold text-[#FAF8F5] transition-colors hover:bg-[#312E2A] dark:bg-[#F5F3EE] dark:text-[#0B0B0C] dark:hover:bg-[#E2DFD7]"
+              >
+                <span>Book a Shoot</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+              <Link
+                to="/galleries"
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#DCD5CA] px-4 text-xs font-medium text-[#181715] transition-colors hover:bg-[#EFEAE2] dark:border-[#2C2C32] dark:text-[#F5F3EE] dark:hover:bg-[#1E1E22]"
+              >
+                <span>Client Galleries</span>
+              </Link>
+            </div>
+          </section>
+        )}
       </div>
 
       <LightboxModal
         photos={lightboxPhotos}
         currentIndex={lightboxIndex}
         mode="portfolio"
+        getOriginRect={getPhotoOriginRect}
         onClose={() => setLightboxIndex(null)}
         onNavigate={(next) => setLightboxIndex(next)}
       />

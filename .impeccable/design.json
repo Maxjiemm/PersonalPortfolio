@@ -1,0 +1,580 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-28T00:39:00.000Z",
+  "title": "Design System: max_with_a_camera",
+  "extensions": {
+    "colorMeta": {
+      "charcoal-ink": {
+        "role": "primary",
+        "displayName": "Charcoal Ink",
+        "canonical": "#181715",
+        "tonalRamp": [
+          "#0E0D0C",
+          "#181715",
+          "#2B2926",
+          "#45423D",
+          "#66625B",
+          "#8D887F",
+          "#BDB8B0",
+          "#EDEAE5"
+        ]
+      },
+      "charcoal-hover": {
+        "role": "primary",
+        "displayName": "Charcoal Hover",
+        "canonical": "#312E2A",
+        "tonalRamp": [
+          "#161513",
+          "#24221F",
+          "#312E2A",
+          "#4A4640",
+          "#69645C",
+          "#8E8980",
+          "#BDB8B0",
+          "#EFECE7"
+        ]
+      },
+      "warm-alabaster": {
+        "role": "neutral",
+        "displayName": "Warm Alabaster",
+        "canonical": "#FAF8F5",
+        "tonalRamp": [
+          "#24211D",
+          "#413C35",
+          "#635C52",
+          "#877F73",
+          "#ADA69B",
+          "#D1CBC1",
+          "#ECE8E1",
+          "#FAF8F5"
+        ]
+      },
+      "raw-linen": {
+        "role": "neutral",
+        "displayName": "Raw Linen",
+        "canonical": "#F3EFE9",
+        "tonalRamp": [
+          "#26231E",
+          "#443F36",
+          "#665E52",
+          "#8A8173",
+          "#AFA79A",
+          "#D0C9BE",
+          "#E7E2DA",
+          "#F3EFE9"
+        ]
+      },
+      "archival-stone": {
+        "role": "neutral",
+        "displayName": "Archival Stone",
+        "canonical": "#EFEAE2",
+        "tonalRamp": [
+          "#26221C",
+          "#443E35",
+          "#665E51",
+          "#898070",
+          "#ADA596",
+          "#CEC7BA",
+          "#E3DDD4",
+          "#EFEAE2"
+        ]
+      },
+      "hairline-sand": {
+        "role": "neutral",
+        "displayName": "Hairline Sand",
+        "canonical": "#E6E0D6",
+        "tonalRamp": [
+          "#25221C",
+          "#423D34",
+          "#635C50",
+          "#867E6F",
+          "#ABA395",
+          "#CBC4B8",
+          "#DED8CE",
+          "#E6E0D6"
+        ]
+      },
+      "input-taupe": {
+        "role": "neutral",
+        "displayName": "Input Taupe",
+        "canonical": "#DCD5CA",
+        "tonalRamp": [
+          "#24201B",
+          "#403A31",
+          "#60584C",
+          "#82796B",
+          "#A59D90",
+          "#C5BEB2",
+          "#DCD5CA",
+          "#F1EDE8"
+        ]
+      },
+      "graphite-muted": {
+        "role": "neutral",
+        "displayName": "Graphite Muted",
+        "canonical": "#6E685F",
+        "tonalRamp": [
+          "#201E1B",
+          "#37342F",
+          "#514D46",
+          "#6E685F",
+          "#8E877E",
+          "#B1ABA3",
+          "#D4D0C9",
+          "#F2F0EC"
+        ]
+      },
+      "darkroom-obsidian": {
+        "role": "neutral",
+        "displayName": "Darkroom Obsidian",
+        "canonical": "#0B0B0C",
+        "tonalRamp": [
+          "#0B0B0C",
+          "#161618",
+          "#26262A",
+          "#3D3D42",
+          "#5C5C63",
+          "#83838A",
+          "#B5B5BC",
+          "#EAEAEF"
+        ]
+      },
+      "darkroom-panel": {
+        "role": "neutral",
+        "displayName": "Darkroom Panel",
+        "canonical": "#111113",
+        "tonalRamp": [
+          "#111113",
+          "#1C1C20",
+          "#2C2C32",
+          "#44444C",
+          "#63636D",
+          "#898994",
+          "#B8B8C2",
+          "#EAEAEF"
+        ]
+      },
+      "darkroom-recessed": {
+        "role": "neutral",
+        "displayName": "Darkroom Recessed",
+        "canonical": "#141416",
+        "tonalRamp": [
+          "#141416",
+          "#202024",
+          "#303036",
+          "#484851",
+          "#666672",
+          "#8C8C97",
+          "#BABAC4",
+          "#EBEBF0"
+        ]
+      },
+      "darkroom-hover": {
+        "role": "neutral",
+        "displayName": "Darkroom Hover",
+        "canonical": "#1E1E22",
+        "tonalRamp": [
+          "#121215",
+          "#1E1E22",
+          "#2F2F35",
+          "#474750",
+          "#666670",
+          "#8D8D97",
+          "#BABAC2",
+          "#ECECF0"
+        ]
+      },
+      "darkroom-border": {
+        "role": "neutral",
+        "displayName": "Darkroom Border",
+        "canonical": "#26262A",
+        "tonalRamp": [
+          "#141417",
+          "#26262A",
+          "#38383E",
+          "#52525A",
+          "#71717A",
+          "#95959E",
+          "#C0C0C7",
+          "#ECECF0"
+        ]
+      },
+      "studio-chalk": {
+        "role": "primary",
+        "displayName": "Studio Chalk",
+        "canonical": "#F5F3EE",
+        "tonalRamp": [
+          "#24231F",
+          "#424039",
+          "#646056",
+          "#888378",
+          "#ADA89D",
+          "#CFCCC4",
+          "#E6E4DD",
+          "#F5F3EE"
+        ]
+      },
+      "studio-chalk-hover": {
+        "role": "primary",
+        "displayName": "Studio Chalk Hover",
+        "canonical": "#E2DFD7",
+        "tonalRamp": [
+          "#24231F",
+          "#403E37",
+          "#615E55",
+          "#848075",
+          "#A8A499",
+          "#CAC6BC",
+          "#E2DFD7",
+          "#F4F2EE"
+        ]
+      },
+      "darkroom-ash": {
+        "role": "neutral",
+        "displayName": "Darkroom Ash",
+        "canonical": "#9A958C",
+        "tonalRamp": [
+          "#22201D",
+          "#3A3732",
+          "#55514B",
+          "#767169",
+          "#9A958C",
+          "#B9B4AC",
+          "#D8D4CE",
+          "#F2F0EC"
+        ]
+      },
+      "status-success": {
+        "role": "semantic",
+        "displayName": "Status Success",
+        "canonical": "#15803D",
+        "tonalRamp": [
+          "#0D2A17",
+          "#114624",
+          "#15803D",
+          "#22A052",
+          "#47B971",
+          "#7BD199",
+          "#B4E8C6",
+          "#E5F8EC"
+        ]
+      },
+      "status-success-dark": {
+        "role": "semantic",
+        "displayName": "Status Success (Dark)",
+        "canonical": "#34D399",
+        "tonalRamp": [
+          "#0B2D20",
+          "#115037",
+          "#197A53",
+          "#22A671",
+          "#34D399",
+          "#6DE2B6",
+          "#A7F0D3",
+          "#E2FAF0"
+        ]
+      },
+      "status-error": {
+        "role": "semantic",
+        "displayName": "Status Error",
+        "canonical": "#9F4A54",
+        "tonalRamp": [
+          "#331418",
+          "#5A242B",
+          "#8A2F3A",
+          "#9F4A54",
+          "#BA6E77",
+          "#D1949B",
+          "#E6BFC4",
+          "#F8E8EA"
+        ]
+      },
+      "status-error-dark": {
+        "role": "semantic",
+        "displayName": "Status Error (Dark)",
+        "canonical": "#E18993",
+        "tonalRamp": [
+          "#361519",
+          "#5E262D",
+          "#8B3B44",
+          "#B85C67",
+          "#E18993",
+          "#EAABB2",
+          "#F2CDD1",
+          "#FBECEF"
+        ]
+      },
+      "status-warn": {
+        "role": "semantic",
+        "displayName": "Status Warn",
+        "canonical": "#B45309",
+        "tonalRamp": [
+          "#361905",
+          "#652D06",
+          "#92400E",
+          "#B45309",
+          "#D97706",
+          "#F0A23C",
+          "#F8CA88",
+          "#FDECD0"
+        ]
+      },
+      "status-warn-dark": {
+        "role": "semantic",
+        "displayName": "Status Warn (Dark)",
+        "canonical": "#E6B450",
+        "tonalRamp": [
+          "#352506",
+          "#61440E",
+          "#946817",
+          "#C6902E",
+          "#E6B450",
+          "#EDCA81",
+          "#F4DFAF",
+          "#FCF4E1"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Page-level editorial headlines (Book a Shoot, Active Client Galleries)."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Gallery card titles, confirmation headings, empty states, and offline archive titles."
+      },
+      "wordmark": {
+        "displayName": "Wordmark",
+        "purpose": "Single-line max_with_a_camera header and footer brand mark."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Introductory copy, form inputs, and helper descriptions."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Navigation links (14px in top bar), buttons, filter tabs, form labels, and captions."
+      },
+      "mono-meta": {
+        "displayName": "Mono Meta",
+        "purpose": "Photo counts, shoot dates, dimensions, and archival eyebrows with tabular numerals."
+      }
+    },
+    "shadows": [
+      {
+        "name": "tab-active",
+        "value": "0 1px 2px rgba(0, 0, 0, 0.05)",
+        "purpose": "Minimal tactile lift for active segmented tabs inside recessed tracks."
+      },
+      {
+        "name": "toast-floating",
+        "value": "0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -4px rgba(0, 0, 0, 0.1)",
+        "purpose": "Transient floating toast notification elevation."
+      },
+      {
+        "name": "studio-toolbar-light",
+        "value": "0 10px 28px rgba(24, 23, 21, 0.08), 0 0 0 1px rgba(24, 23, 21, 0.04)",
+        "purpose": "Slide Studio floating toolbar in Warm Alabaster light mode."
+      },
+      {
+        "name": "studio-toolbar-dark",
+        "value": "0 10px 30px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.04)",
+        "purpose": "Slide Studio floating toolbar in Darkroom Obsidian dark mode."
+      },
+      {
+        "name": "studio-popover-light",
+        "value": "0 18px 46px rgba(24, 23, 21, 0.14), 0 0 0 1px rgba(24, 23, 21, 0.05)",
+        "purpose": "Slide Studio popovers and sheets in light mode."
+      },
+      {
+        "name": "studio-popover-dark",
+        "value": "0 18px 50px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.05)",
+        "purpose": "Slide Studio popovers and sheets in dark mode."
+      }
+    ],
+    "motion": [
+      {
+        "name": "color-fast",
+        "value": "150ms ease",
+        "purpose": "Interactive color shifts on buttons, links, and nav items."
+      },
+      {
+        "name": "theme-shift",
+        "value": "200ms ease",
+        "purpose": "Smooth transitions across surfaces when toggling Warm Alabaster / Darkroom Obsidian."
+      },
+      {
+        "name": "toast-enter",
+        "value": "180ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Slide and fade entrance/exit for floating toast notifications."
+      },
+      {
+        "name": "photo-hover",
+        "value": "500ms ease-out",
+        "purpose": "Restrained 1.02x–1.025x scale hover on portfolio and gallery cover prints."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "xs",
+        "value": "480px"
+      },
+      {
+        "name": "studio-phone",
+        "value": "560px"
+      },
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "studio-tablet",
+        "value": "820px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "studio-compact",
+        "value": "1100px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      },
+      {
+        "name": "portfolio-max",
+        "value": "1440px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "High-contrast Charcoal Ink CTA button for core actions like Open, Send Inquiry, and Back to Portfolio.",
+      "html": "<button type=\"button\" class=\"ds-btn-primary\">Send Inquiry</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 20px; border: none; border-radius: 8px; background: #181715; color: #FAF8F5; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; font-weight: 600; cursor: pointer; transition: background-color 150ms ease, opacity 150ms ease; } .ds-btn-primary:hover { background: #312E2A; } .ds-btn-primary:focus-visible { outline: 2px solid #181715; outline-offset: 2px; } .ds-btn-primary:active { background: #181715; opacity: 0.9; }"
+    },
+    {
+      "name": "Secondary Outline Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Quiet hairline-bordered button for secondary actions like Send Another Inquiry or cancel.",
+      "html": "<button type=\"button\" class=\"ds-btn-secondary\">Send Another Inquiry</button>",
+      "css": ".ds-btn-secondary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 16px; border: 1px solid #DCD5CA; border-radius: 8px; background: #FAF8F5; color: #181715; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 150ms ease, border-color 150ms ease; } .ds-btn-secondary:hover { background: #EFEAE2; } .ds-btn-secondary:focus-visible { outline: 2px solid #181715; outline-offset: 2px; } .ds-btn-secondary:active { background: #E6E0D6; }"
+    },
+    {
+      "name": "Theme Toggle Pill",
+      "kind": "chip",
+      "refersTo": "theme-pill",
+      "description": "Full-pill header control toggling between Warm Alabaster light mode and Darkroom Obsidian dark mode.",
+      "html": "<button type=\"button\" class=\"ds-theme-pill\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"/></svg><span>Dark Studio</span></button>",
+      "css": ".ds-theme-pill { display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 16px; border: 1px solid #E6E0D6; border-radius: 9999px; background: rgba(243, 239, 233, 0.7); color: #181715; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 12px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color 150ms ease; } .ds-theme-pill:hover { background: #ECE6DC; } .ds-theme-pill:focus-visible { outline: 2px solid #181715; outline-offset: 2px; } .ds-theme-pill:active { background: #E6E0D6; }"
+    },
+    {
+      "name": "Category Filter Tabs",
+      "kind": "nav",
+      "description": "Recessed Raw Linen segmented tab track for filtering portfolio photography categories.",
+      "html": "<div class=\"ds-tabs\" role=\"tablist\"><button type=\"button\" class=\"ds-tab ds-tab-active\" role=\"tab\" aria-selected=\"true\">All</button><button type=\"button\" class=\"ds-tab\" role=\"tab\" aria-selected=\"false\">Automotive</button><button type=\"button\" class=\"ds-tab\" role=\"tab\" aria-selected=\"false\">Portrait</button></div>",
+      "css": ".ds-tabs { display: inline-flex; align-items: center; gap: 4px; padding: 4px; border-radius: 8px; background: #F3EFE9; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; } .ds-tab { border: none; border-radius: 6px; padding: 6px 12px; background: transparent; color: #6E685F; font-size: 12px; font-weight: 500; cursor: pointer; transition: background-color 150ms ease, color 150ms ease; } .ds-tab:hover { color: #181715; } .ds-tab:focus-visible { outline: 2px solid #181715; outline-offset: 1px; } .ds-tab:active { opacity: 0.85; } .ds-tab-active { background: #FAF8F5; color: #181715; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05); }"
+    },
+    {
+      "name": "Text Input",
+      "kind": "input",
+      "refersTo": "input-text",
+      "description": "Generous 44px form control for gallery lookup and booking inquiries with quiet hairline border.",
+      "html": "<input type=\"text\" class=\"ds-input\" placeholder=\"e.g. villa-dusk-editorial\" aria-label=\"Gallery code\" />",
+      "css": ".ds-input { height: 44px; width: 100%; max-width: 320px; padding: 0 14px; border: 1px solid #DCD5CA; border-radius: 8px; background: #FAF8F5; color: #181715; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 14px; outline: none; transition: border-color 150ms ease; } .ds-input::placeholder { color: rgba(110, 104, 95, 0.65); } .ds-input:hover { border-color: #B8B0A3; } .ds-input:focus-visible { border-color: #181715; }"
+    },
+    {
+      "name": "Sticky Editorial Navbar",
+      "kind": "nav",
+      "description": "Three-zone 64px frosted editorial header with Cormorant Garamond wordmark, underlined active link, and theme pill.",
+      "html": "<header class=\"ds-nav\"><span class=\"ds-nav-brand\">max_with_a_camera</span><nav class=\"ds-nav-links\"><a class=\"ds-nav-link ds-nav-active\" href=\"#\">Portfolio</a><a class=\"ds-nav-link\" href=\"#\">Client Galleries</a><a class=\"ds-nav-link\" href=\"#\">Bookings</a></nav><span class=\"ds-nav-pill\">Dark Studio</span></header>",
+      "css": ".ds-nav { display: flex; align-items: center; justify-content: space-between; gap: 24px; height: 64px; padding: 0 24px; border-bottom: 1px solid #E6E0D6; background: rgba(250, 248, 245, 0.92); backdrop-filter: blur(12px); color: #181715; } .ds-nav-brand { font-family: \"Cormorant Garamond\", Georgia, Cambria, serif; font-size: 20px; font-weight: 500; letter-spacing: 0.02em; white-space: nowrap; } .ds-nav-links { display: flex; align-items: center; gap: 24px; font-family: \"Manrope\", -apple-system, BlinkMacSystemFont, sans-serif; font-size: 14px; } .ds-nav-link { color: #6E685F; text-decoration: none; transition: color 150ms ease; } .ds-nav-link:hover { color: #181715; } .ds-nav-link:focus-visible { outline: 2px solid #181715; outline-offset: 4px; } .ds-nav-active { color: #181715; text-decoration: underline; text-underline-offset: 8px; text-decoration-color: rgba(24, 23, 21, 0.5); } .ds-nav-pill { padding: 8px 14px; border: 1px solid #E6E0D6; border-radius: 9999px; background: rgba(243, 239, 233, 0.7); font-family: \"Manrope\", sans-serif; font-size: 12px; font-weight: 500; }"
+    },
+    {
+      "name": "Client Gallery Card",
+      "kind": "card",
+      "refersTo": "gallery-card",
+      "description": "Sharp 0px archival frame presenting active proofing shoots with 1px hairline border and tabular photo count.",
+      "html": "<a class=\"ds-card\" href=\"#\"><div class=\"ds-card-media\"></div><div class=\"ds-card-body\"><div class=\"ds-card-meta\">Atelier Solis · Dec 2026</div><div class=\"ds-card-title\">Winter Editorial</div><div class=\"ds-card-foot\"><span class=\"ds-card-count\">48 photographs</span><span class=\"ds-card-cta\">Open Proofing →</span></div></div></a>",
+      "css": ".ds-card { display: flex; flex-direction: column; max-width: 320px; border: 1px solid #E6E0D6; border-radius: 0; background: #FAF8F5; color: #181715; text-decoration: none; transition: border-color 150ms ease; } .ds-card:hover { border-color: rgba(24, 23, 21, 0.4); } .ds-card:focus-visible { outline: 2px solid #181715; outline-offset: 2px; } .ds-card:active { opacity: 0.92; } .ds-card-media { aspect-ratio: 4 / 3; background: linear-gradient(135deg, #EFEAE2, #DCD5CA); } .ds-card-body { padding: 20px; } .ds-card-meta { font-family: \"Manrope\", sans-serif; font-size: 12px; color: #6E685F; } .ds-card-title { margin-top: 8px; font-family: \"Cormorant Garamond\", Georgia, Cambria, serif; font-size: 24px; font-weight: 400; line-height: 1.2; } .ds-card-foot { display: flex; justify-content: space-between; align-items: center; margin-top: 20px; padding-top: 14px; border-top: 1px solid #E6E0D6; font-size: 12px; } .ds-card-count { font-family: \"JetBrains Mono\", monospace; color: #6E685F; font-variant-numeric: tabular-nums; } .ds-card-cta { font-family: \"Manrope\", sans-serif; font-weight: 500; }"
+    },
+    {
+      "name": "NAS Offline Archive Banner",
+      "kind": "custom",
+      "description": "Signature sharp-edged branded fallback rendered when the self-hosted Buffalo NAS gateway is temporarily unreachable.",
+      "html": "<div class=\"ds-offline\"><div class=\"ds-offline-icon\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 20h.01\"/><path d=\"M8.5 16.429a5 5 0 0 1 7 0\"/><path d=\"M5 12.859a10 10 0 0 1 5.17-2.69\"/><path d=\"M19 12.859a10 10 0 0 0-2.007-1.523\"/><path d=\"m2 2 20 20\"/></svg></div><p class=\"ds-offline-eyebrow\">max_with_a_camera · Studio Archive</p><h2 class=\"ds-offline-title\">Gallery Temporarily Offline</h2><button type=\"button\" class=\"ds-offline-btn\">Retry Connection</button></div>",
+      "css": ".ds-offline { padding: 36px 24px; border: 1px solid #DCD5CA; border-radius: 0; background: rgba(243, 239, 233, 0.7); text-align: center; color: #181715; } .ds-offline-icon { display: inline-flex; align-items: center; justify-content: center; width: 48px; height: 48px; border: 1px solid #DCD5CA; background: #FAF8F5; color: #6E685F; } .ds-offline-eyebrow { margin: 18px 0 0; font-family: \"JetBrains Mono\", monospace; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: #6E685F; } .ds-offline-title { margin: 8px 0 0; font-family: \"Cormorant Garamond\", Georgia, Cambria, serif; font-size: 26px; font-weight: 400; line-height: 1.25; } .ds-offline-btn { display: inline-flex; align-items: center; justify-content: center; height: 40px; margin-top: 20px; padding: 0 20px; border: 1px solid #181715; border-radius: 0; background: #181715; color: #FAF8F5; font-family: \"Manrope\", sans-serif; font-size: 12px; font-weight: 600; letter-spacing: 0.02em; cursor: pointer; transition: background-color 150ms ease; } .ds-offline-btn:hover { background: #312E2A; } .ds-offline-btn:focus-visible { outline: 2px solid #181715; outline-offset: 2px; } .ds-offline-btn:active { opacity: 0.9; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Darkroom & Print Table",
+    "overview": "The `max_with_a_camera` interface behaves like a sunlit fine-art print table by day and an obsidian darkroom viewing table by night. Every architectural surface—navigation, borders, typography, and controls—is intentionally achromatic so the photographs themselves remain the sole source of chromatic energy on the page.\n\nRestraint is the craft. Photographs, gallery cards, forms, and status banners keep sharp `0px` corners and flat `1px` hairlines instead of rounded cards or heavy drop shadows, letting the work read like archival prints rather than SaaS widgets. No decorative accent colors, neon gradients, fake social-proof badges, or loud animations appear on the main photography site.\n\nSlide Studio (`/studio`, planned to move to a separate personal subdomain for friends) inherits the exact Warm Alabaster and Darkroom Obsidian studio shell so switching routes feels cohesive, while granting its canvas explicit creative freedom for playful personal frames (SCRL cards, Polaroids, and Minecraft HUD overlays) without leaking that playfulness back onto the client-facing portfolio.",
+    "keyCharacteristics": [
+      "Achromatic dual-theme architecture: Warm Alabaster (`#FAF8F5`) light mode and Darkroom Obsidian (`#0B0B0C`) dark mode, persisted via `mwac_theme`.",
+      "High-contrast editorial serif headings (`Cormorant Garamond`) paired with crisp humanist UI sans (`Manrope`) and tabular monospace metadata (`JetBrains Mono`).",
+      "Sharp `0px` print edges on all imagery and editorial containers, paired with softly rounded (`8px`) interactive controls and a full-pill (`9999px`) theme toggle.",
+      "Flat tonal layering separated by `1px` structural hairlines; drop shadows appear strictly on floating overlays and editor popovers."
+    ],
+    "rules": [
+      {
+        "name": "The Achromatic Chrome Rule",
+        "body": "Never introduce decorative brand hues, colored hero backdrops, or saturated gradients onto the main site chrome. If a non-neutral color appears outside a photograph, it must communicate success, warning, or error.",
+        "section": "colors"
+      },
+      {
+        "name": "The Dual-Table Parity Rule",
+        "body": "Every surface, border, and ink role must map cleanly between Warm Alabaster light mode and Darkroom Obsidian dark mode using the established neutral pairs—never raw `#FFFFFF` or `#000000` on main editorial surfaces.",
+        "section": "colors"
+      },
+      {
+        "name": "The Regular-Weight Serif Rule",
+        "body": "Set `Cormorant Garamond` headlines at weight `400` (`500` only on the wordmark). Never bold display serifs (`700`) on the main site—scale and whitespace create hierarchy, not weight.",
+        "section": "typography"
+      },
+      {
+        "name": "The Optical Darkroom Tracking Rule",
+        "body": "Preserve the subtle `0.008em` body letter-spacing in `.dark` mode (`src/index.css`) and `tabular-nums` on every numeric count or date so numbers never jitter when filters or counts update.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat Print-Table Rule",
+        "body": "Never add drop shadows to photographs, gallery cards, booking forms, or inline status banners. Reserve elevation exclusively for transient floating layers (toasts, lightboxes, and Slide Studio toolbars/popovers).",
+        "section": "elevation"
+      },
+      {
+        "name": "The Sharp Print, Soft Control Rule",
+        "body": "Photographs and editorial containers always stay `0px` sharp like mounted prints; only actionable UI controls (buttons, inputs, tabs, pills) receive corner radius (`6px`, `8px`, or `9999px`).",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "Do keep all main-site surfaces and borders strictly within the Warm Alabaster (`#FAF8F5` / `#F3EFE9` / `#E6E0D6`) and Darkroom Obsidian (`#0B0B0C` / `#111113` / `#26262A`) neutral ladders so photographs own all visual color.",
+      "Do frame photographs, gallery cards, forms, and inline banners with sharp `0px` corners and `1px` structural hairlines.",
+      "Do pair `Cormorant Garamond` at weight `400` (`500` on wordmark) with `Manrope` for UI copy and `JetBrains Mono` with `tabular-nums` for counts, dates, and dimensions.",
+      "Do honor `prefers-reduced-motion` and keep main-site motion restrained (`150ms–200ms` color shifts, `500ms ease-out` `1.02×` photo hover).",
+      "Do confine playful creative frames (SCRL cards, Polaroids, Minecraft HUD overlays) strictly to Slide Studio's Personal mode canvas (`/studio`, planned personal subdomain)."
+    ],
+    "donts": [
+      "Don't add decorative accent hues, colored badges, or neon gradients to main-site navigation, buttons, or hero sections.",
+      "Don't round photograph corners or apply drop shadows to gallery cards, booking forms, or portfolio prints.",
+      "Don't add SaaS marketing clutter—no fake testimonial cards, pricing tables, inflated stat counters, or noisy entrance animations.",
+      "Don't bold `Cormorant Garamond` display headlines above weight `500` or use raw `#FFFFFF` / `#000000` for main editorial backgrounds."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "760d826ff8b85b158c7a335912aa7c03b70eea86eb90f1aa3f3d10a76460369c"
+  }
+}

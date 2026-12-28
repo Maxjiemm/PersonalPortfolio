@@ -21,8 +21,14 @@ export function Footer() {
           <Link to="/" className="transition-colors hover:text-[#181715] dark:hover:text-[#F5F3EE]">
             Portfolio
           </Link>
+          <Link to="/about" className="transition-colors hover:text-[#181715] dark:hover:text-[#F5F3EE]">
+            About
+          </Link>
           <Link to="/galleries" className="transition-colors hover:text-[#181715] dark:hover:text-[#F5F3EE]">
             Client Galleries
+          </Link>
+          <Link to="/bookings" className="transition-colors hover:text-[#181715] dark:hover:text-[#F5F3EE]">
+            Bookings
           </Link>
           <a
             href="https://instagram.com/max_with_a_camera"

@@ -88,9 +88,6 @@ db.exec(schemaSql);
 const portfolioColumns = db.prepare('PRAGMA table_info(portfolio_items)').all() as Array<{ name: string }>;
 if (!portfolioColumns.some((col) => col.name === 'client_name')) {
   db.exec("ALTER TABLE portfolio_items ADD COLUMN client_name TEXT NOT NULL DEFAULT ''");
-  db.prepare("UPDATE portfolio_items SET client_name = 'Atelier Solis' WHERE id = 'seed_port_2'").run();
-  db.prepare("UPDATE portfolio_items SET client_name = 'Clara & Matteo' WHERE id = 'seed_port_3'").run();
-  db.prepare("UPDATE portfolio_items SET client_name = 'Casa Terracotta' WHERE id = 'seed_port_6'").run();
 }
 if (!portfolioColumns.some((col) => col.name === 'priority')) {
   db.exec('ALTER TABLE portfolio_items ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
@@ -720,7 +717,7 @@ function seedInitialData(): void {
       filename: 'MWAC_0412_Amalfi_Cliffside.jpg',
       title: 'Amalfi Terrace at Last Light',
       clientName: '',
-      category: 'Coastal Editorial',
+      category: 'Travel',
       location: 'Ravello, Italy',
       year: '2026',
       width: 1600,
@@ -731,8 +728,8 @@ function seedInitialData(): void {
       path: '/src/assets/images/portrait_studio_linen_1795480401728.jpg',
       filename: 'MWAC_0428_Linen_Portrait.jpg',
       title: 'North Window Linen Study',
-      clientName: 'Atelier Solis',
-      category: 'Portraiture',
+      clientName: '',
+      category: 'Portraits',
       location: 'Milan, Italy',
       year: '2026',
       width: 1200,
@@ -742,9 +739,9 @@ function seedInitialData(): void {
     {
       path: '/src/assets/images/couple_terrace_dusk_1795480412216.jpg',
       filename: 'MWAC_0441_Villa_Walk.jpg',
-      title: 'Clara & Matteo, Villa Dusk',
-      clientName: 'Clara & Matteo',
-      category: 'Couples & Intimate',
+      title: 'Villa Terrace at Dusk',
+      clientName: '',
+      category: 'Portraits',
       location: 'Tuscany, Italy',
       year: '2026',
       width: 1600,
@@ -756,7 +753,7 @@ function seedInitialData(): void {
       filename: 'MWAC_0456_Travertine_Geometry.jpg',
       title: 'Travertine Afternoon Geometry',
       clientName: '',
-      category: 'Architecture',
+      category: 'Editorial',
       location: 'Puglia, Italy',
       year: '2026',
       width: 1600,
@@ -768,7 +765,7 @@ function seedInitialData(): void {
       filename: 'MWAC_0473_Morning_Mist.jpg',
       title: 'Early Cobblestone Silence',
       clientName: '',
-      category: 'Documentary',
+      category: 'Travel',
       location: 'Prague, Czechia',
       year: '2025',
       width: 1200,
@@ -779,8 +776,8 @@ function seedInitialData(): void {
       path: '/src/assets/images/ceramic_still_life_1795480401553.jpg',
       filename: 'MWAC_0489_Olive_Stoneware.jpg',
       title: 'Olive Branch & Stoneware',
-      clientName: 'Casa Terracotta',
-      category: 'Still Life',
+      clientName: '',
+      category: 'Editorial',
       location: 'Florence, Italy',
       year: '2026',
       width: 1600,
@@ -810,6 +807,14 @@ function seedInitialData(): void {
         idx,
         asset.featured
       );
+    });
+  } else {
+    // Keep existing local preview seed rows aligned with PRODUCT.md disciplines (never touches real NAS items)
+    const updateSeeded = db.prepare(
+      `UPDATE portfolio_items SET title = ?, client_name = ?, category = ? WHERE id = ? AND is_seeded = 1`
+    );
+    seededAssets.forEach((asset, idx) => {
+      updateSeeded.run(asset.title, asset.clientName, asset.category, `seed_port_${idx + 1}`);
     });
   }
 

@@ -21,11 +21,38 @@
     text-wrap: balance;
   }
 
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
   button, a, input, select, textarea {
     outline-color: #181715;
   }
 
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #181715;
+    outline-offset: 2px;
+  }
+
   .dark button, .dark a, .dark input, .dark select, .dark textarea {
+    outline-color: #F5F3EE;
+  }
+
+  .dark button:focus-visible,
+  .dark a:focus-visible,
+  .dark input:focus-visible,
+  .dark select:focus-visible,
+  .dark textarea:focus-visible {
     outline-color: #F5F3EE;
   }
 }
@@ -34,10 +61,49 @@
   font-variant-numeric: tabular-nums;
 }
 
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.portfolio-card > button,
+.portfolio-card > figcaption {
+  transition: opacity 260ms cubic-bezier(0.16, 1, 0.3, 1), color 200ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .portfolio-grid:has(.portfolio-card:hover) .portfolio-card:not(:hover) > button,
+  .portfolio-grid:has(.portfolio-card:hover) .portfolio-card:not(:hover) > figcaption {
+    opacity: 0.74;
+    transition-delay: 25ms;
+  }
+
+  .portfolio-grid:has(.portfolio-card:hover) .portfolio-card:hover figcaption {
+    color: #181715;
+  }
+
+  .dark .portfolio-grid:has(.portfolio-card:hover) .portfolio-card:hover figcaption {
+    color: #F5F3EE;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .portfolio-card img {
+    transition: none !important;
+    transform: none !important;
+  }
+
+  .animate-pulse,
+  .animate-spin {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
   }
 }

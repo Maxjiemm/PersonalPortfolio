@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
-import { ChevronLeft, ChevronRight, Download, Heart, MessageSquare, ThumbsDown, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
+import { ChevronLeft, ChevronRight, Download, Heart, Loader2, MessageSquare, ThumbsDown, X } from 'lucide-react';
 import type { PhotoComment, ReactionType, WatermarkPreset } from '../types';
 import { CommentPanelContent } from './CommentDrawer';
 import { EditorialImage } from './WatermarkFrame';
@@ -23,11 +24,31 @@ interface LightboxModalProps {
   mode: 'proofing' | 'delivery' | 'portfolio';
   allowDownload?: boolean;
   watermarkPreset?: WatermarkPreset;
+  getOriginRect?: (photoId: string) => DOMRect | null;
   onClose: () => void;
   onNavigate: (nextIndex: number) => void;
   onReact?: (photoId: string, reaction: ReactionType) => void;
   onSubmitComment?: (photoId: string, authorName: string, body: string) => Promise<void>;
   onDownload?: (photo: LightboxPhoto) => void;
+}
+
+interface FlipDelta {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+function computeFlipDelta(rect: DOMRect | null): FlipDelta | null {
+  if (!rect || typeof window === 'undefined') return null;
+  if (rect.width <= 0 || rect.height <= 0) return null;
+  if (rect.bottom < 0 || rect.top > window.innerHeight) return null;
+  const centerX = rect.left + rect.width / 2;
+  const centerY = rect.top + rect.height / 2;
+  const dx = centerX - window.innerWidth / 2;
+  const dy = centerY - window.innerHeight / 2;
+  const targetRefWidth = Math.min(window.innerWidth * 0.84, 1080);
+  const scale = Math.min(0.95, Math.max(0.32, rect.width / Math.max(1, targetRefWidth)));
+  return { x: dx, y: dy, scale };
 }
 
 export function LightboxModal({
@@ -36,24 +57,91 @@ export function LightboxModal({
   mode,
   allowDownload = true,
   watermarkPreset = 'lower-third',
+  getOriginRect,
   onClose,
   onNavigate,
   onReact,
   onSubmitComment,
   onDownload,
 }: LightboxModalProps) {
+  const prefersReducedMotion = useReducedMotion();
   const [commentsOpen, setCommentsOpen] = useState(false);
-  const touchStartX = useRef<number | null>(null);
+  const [imageLoading, setImageLoading] = useState(false);
+  const [dragY, setDragY] = useState(0);
+  const [navDirection, setNavDirection] = useState<-1 | 0 | 1>(0);
+  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
   const isOpen = currentIndex !== null && currentIndex >= 0 && currentIndex < photos.length;
   const current = isOpen ? photos[currentIndex] : null;
 
-  // Reset comments drawer state whenever lightbox closes
+  const navigateWithDirection = useCallback(
+    (nextIndex: number, dir: -1 | 1) => {
+      setNavDirection(dir);
+      onNavigate(nextIndex);
+    },
+    [onNavigate]
+  );
+
+  // Capture origin grid card rect once when lightbox opens for Print-Table Lift (#1)
+  const openFlip = useMemo(() => {
+    if (!isOpen || !current || prefersReducedMotion || !getOriginRect) return null;
+    return computeFlipDelta(getOriginRect(current.id));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  // Reset comments drawer & browse direction whenever lightbox closes
   useEffect(() => {
     if (!isOpen) {
       setCommentsOpen(false);
+      setNavDirection(0);
     }
   }, [isOpen]);
+
+  // Move focus into the dialog on open and restore to the opener button on close
+  useEffect(() => {
+    if (isOpen) {
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const frame = requestAnimationFrame(() => {
+        (closeButtonRef.current ?? dialogRef.current)?.focus();
+      });
+      return () => cancelAnimationFrame(frame);
+    }
+
+    const opener = openerRef.current;
+    openerRef.current = null;
+    if (opener && opener.isConnected) {
+      opener.focus();
+    }
+  }, [isOpen]);
+
+  // Mark background app root inert while lightbox is open so AT/Tab stays inside modal
+  useEffect(() => {
+    if (!isOpen) return;
+    const root = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
+    if (!root) return;
+    const prevInert = root.inert;
+    const prevAriaHidden = root.getAttribute('aria-hidden');
+    root.inert = true;
+    root.setAttribute('aria-hidden', 'true');
+    return () => {
+      root.inert = Boolean(prevInert);
+      if (prevAriaHidden === null) {
+        root.removeAttribute('aria-hidden');
+      } else {
+        root.setAttribute('aria-hidden', prevAriaHidden);
+      }
+    };
+  }, [isOpen]);
+
+  // Show subtle loading indicator while uncached high-res photos decode & reset swipe drag state
+  useEffect(() => {
+    setImageLoading(Boolean(isOpen && current?.src));
+    setDragY(0);
+    touchStart.current = null;
+  }, [isOpen, current?.src, currentIndex]);
 
   // Preload adjacent photos so keyboard/arrow browsing feels instant
   useEffect(() => {
@@ -77,6 +165,34 @@ export function LightboxModal({
       const inInput =
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
+      if (e.key === 'Tab') {
+        const container = dialogRef.current;
+        if (!container) return;
+        const focusable = Array.from(
+          container.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter((el) => el.offsetParent !== null);
+        if (focusable.length === 0) {
+          e.preventDefault();
+          container.focus();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (e.shiftKey) {
+          if (!active || active === first || !container.contains(active)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !container.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
         if (commentsOpen) {
           setCommentsOpen(false);
@@ -88,9 +204,9 @@ export function LightboxModal({
       if (inInput) return;
 
       if (e.key === 'ArrowRight') {
-        onNavigate((currentIndex + 1) % photos.length);
+        navigateWithDirection((currentIndex + 1) % photos.length, 1);
       } else if (e.key === 'ArrowLeft') {
-        onNavigate((currentIndex - 1 + photos.length) % photos.length);
+        navigateWithDirection((currentIndex - 1 + photos.length) % photos.length, -1);
       } else if (mode === 'proofing' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         const lower = e.key.toLowerCase();
         if (lower === 'l' && onReact) {
@@ -110,69 +226,115 @@ export function LightboxModal({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen, currentIndex, current, mode, photos.length, commentsOpen, onClose, onNavigate, onReact]);
+  }, [isOpen, currentIndex, current, mode, photos.length, commentsOpen, onClose, navigateWithDirection, onReact]);
 
   const handleTouchStart = (e: React.TouchEvent) => {
-    touchStartX.current = e.touches[0]?.clientX ?? null;
+    if (commentsOpen || e.touches.length !== 1) {
+      touchStart.current = null;
+      setDragY(0);
+      return;
+    }
+    const touch = e.touches[0];
+    touchStart.current = { x: touch.clientX, y: touch.clientY };
   };
 
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (touchStartX.current === null || currentIndex === null) return;
-    const endX = e.changedTouches[0]?.clientX ?? touchStartX.current;
-    const delta = endX - touchStartX.current;
-    touchStartX.current = null;
-    if (Math.abs(delta) > 54) {
-      if (delta < 0) onNavigate((currentIndex + 1) % photos.length);
-      else onNavigate((currentIndex - 1 + photos.length) % photos.length);
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (!touchStart.current || commentsOpen || e.touches.length !== 1) {
+      touchStart.current = null;
+      setDragY(0);
+      return;
+    }
+    const touch = e.touches[0];
+    const deltaX = touch.clientX - touchStart.current.x;
+    const deltaY = touch.clientY - touchStart.current.y;
+    if (deltaY > 10 && deltaY > Math.abs(deltaX) * 1.2) {
+      setDragY(Math.min(deltaY, 180));
+    } else if (dragY !== 0) {
+      setDragY(0);
     }
   };
 
-  return (
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    const start = touchStart.current;
+    touchStart.current = null;
+    setDragY(0);
+    if (!start || currentIndex === null || commentsOpen) return;
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const deltaX = touch.clientX - start.x;
+    const deltaY = touch.clientY - start.y;
+
+    if (deltaY > 72 && deltaY > Math.abs(deltaX) * 1.2) {
+      onClose();
+      return;
+    }
+    if (Math.abs(deltaX) > 54 && Math.abs(deltaX) > Math.abs(deltaY) * 1.2) {
+      if (photos.length <= 1) return;
+      if (deltaX < 0) navigateWithDirection((currentIndex + 1) % photos.length, 1);
+      else navigateWithDirection((currentIndex - 1 + photos.length) % photos.length, -1);
+    }
+  };
+
+  const handleTouchCancel = () => {
+    touchStart.current = null;
+    setDragY(0);
+  };
+
+  const modalTree = (
     <AnimatePresence>
       {isOpen && current && currentIndex !== null && (
         <motion.div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-label={current.title}
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
+          transition={{ duration: prefersReducedMotion ? 0.14 : 0.24, ease: [0.16, 1, 0.3, 1] }}
           onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
+          onTouchCancel={handleTouchCancel}
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0B0C]/92 backdrop-blur-xl"
         >
           {/* Top Bar inside Lightbox */}
-          <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between px-5 py-4 sm:px-8">
-            <div className="pointer-events-auto flex items-center gap-3 text-xs text-white/80">
-              <span className="font-mono tabular-nums">
+          <div className="pointer-events-none fixed inset-x-0 top-0 z-20 flex items-center justify-between gap-4 px-5 py-4 sm:px-8">
+            <div className="pointer-events-auto flex min-w-0 items-center gap-3 text-xs text-[#F5F3EE]/85">
+              <span className="shrink-0 font-mono tabular-nums">
                 {currentIndex + 1} / {photos.length}
               </span>
-              <span aria-hidden="true" className="opacity-40">
+              <span aria-hidden="true" className="shrink-0 opacity-40">
                 ·
               </span>
-              <span className="max-w-[220px] truncate sm:max-w-md">{current.title}</span>
-              {current.subtitle && (
-                <>
-                  <span aria-hidden="true" className="hidden opacity-40 sm:inline">
-                    ·
-                  </span>
-                  <span className="hidden text-white/60 sm:inline">{current.subtitle}</span>
-                </>
-              )}
+              <div className="flex min-w-0 flex-col sm:flex-row sm:items-center sm:gap-2">
+                <span className="max-w-[200px] truncate sm:max-w-md">{current.title}</span>
+                {current.subtitle && (
+                  <>
+                    <span aria-hidden="true" className="hidden opacity-40 sm:inline">
+                      ·
+                    </span>
+                    <span className="max-w-[200px] truncate text-[#F5F3EE]/60 sm:max-w-xs">
+                      {current.subtitle}
+                    </span>
+                  </>
+                )}
+              </div>
             </div>
 
-            <div className="pointer-events-auto flex items-center gap-3">
+            <div className="pointer-events-auto flex shrink-0 items-center gap-3">
               {mode === 'proofing' && (
-                <span className="hidden text-[11px] text-white/50 md:inline">
+                <span className="hidden text-xs text-[#F5F3EE]/55 md:inline">
                   ← → navigate · L like · D dislike · C notes
                 </span>
               )}
               <button
+                ref={closeButtonRef}
                 type="button"
                 onClick={onClose}
                 aria-label="Close lightbox"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-black/40 text-white backdrop-blur-md transition-colors hover:bg-white/15"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#F5F3EE]/18 bg-[#0B0B0C]/65 text-[#F5F3EE] backdrop-blur-md transition-colors hover:bg-[#F5F3EE]/15"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -184,17 +346,17 @@ export function LightboxModal({
             <>
               <button
                 type="button"
-                onClick={() => onNavigate((currentIndex - 1 + photos.length) % photos.length)}
+                onClick={() => navigateWithDirection((currentIndex - 1 + photos.length) % photos.length, -1)}
                 aria-label="Previous photograph"
-                className="fixed left-3 top-1/2 z-20 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/40 text-white backdrop-blur-md transition-colors hover:bg-white/15 sm:left-6"
+                className="fixed left-3 top-1/2 z-20 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-[#F5F3EE]/18 bg-[#0B0B0C]/65 text-[#F5F3EE] backdrop-blur-md transition-colors hover:bg-[#F5F3EE]/15 sm:left-6"
               >
                 <ChevronLeft className="h-5 w-5" />
               </button>
               <button
                 type="button"
-                onClick={() => onNavigate((currentIndex + 1) % photos.length)}
+                onClick={() => navigateWithDirection((currentIndex + 1) % photos.length, 1)}
                 aria-label="Next photograph"
-                className={`fixed top-1/2 z-20 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/40 text-white backdrop-blur-md transition-colors hover:bg-white/15 ${
+                className={`fixed top-1/2 z-20 inline-flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-full border border-[#F5F3EE]/18 bg-[#0B0B0C]/65 text-[#F5F3EE] backdrop-blur-md transition-colors hover:bg-[#F5F3EE]/15 ${
                   commentsOpen ? 'right-3 lg:right-[26rem]' : 'right-3 sm:right-6'
                 }`}
               >
@@ -208,28 +370,112 @@ export function LightboxModal({
             onClick={(e) => {
               if (e.target === e.currentTarget) onClose();
             }}
-            className={`flex h-full w-full items-center justify-center px-4 pb-20 pt-16 sm:px-16 ${
+            className={`flex h-full w-full items-center justify-center px-4 ${
+              mode === 'portfolio' ? 'py-16' : 'pb-20 pt-16'
+            } sm:px-16 ${
               commentsOpen ? 'lg:pr-[26rem]' : ''
             }`}
           >
-            <motion.div
-              key={current.id}
-              initial={{ opacity: 0, scale: 0.985 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.985 }}
-              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className="relative flex max-h-[90vh] max-w-full items-center justify-center"
+            <div
+              style={
+                dragY > 0
+                  ? {
+                      transform: `translateY(${dragY}px)`,
+                      opacity: Math.max(0.45, 1 - dragY / 260),
+                    }
+                  : undefined
+              }
+              className="flex max-h-[90vh] max-w-full items-center justify-center"
             >
-              <EditorialImage
-                src={current.src}
-                alt={current.title}
-                loading="eager"
-                className="max-h-[80vh] max-w-[90vw] bg-transparent shadow-2xl"
-                imgClassName="max-h-[80vh] max-w-[90vw] w-auto h-auto object-contain"
-                showSeededWatermark={mode === 'proofing' && Boolean(current.isSeeded)}
-                watermarkPreset={watermarkPreset}
-              />
-            </motion.div>
+              <motion.div
+                variants={{
+                  openFrom: () =>
+                    openFlip
+                      ? { x: openFlip.x, y: openFlip.y, scale: openFlip.scale, opacity: 0.55 }
+                      : { opacity: 0, scale: prefersReducedMotion ? 1 : 0.985 },
+                  open: { x: 0, y: 0, scale: 1, opacity: 1 },
+                  closeTo: () => {
+                    const closeFlip =
+                      !prefersReducedMotion && dragY === 0 && getOriginRect
+                        ? computeFlipDelta(getOriginRect(current.id))
+                        : null;
+                    if (closeFlip) {
+                      return {
+                        x: closeFlip.x,
+                        y: closeFlip.y,
+                        scale: closeFlip.scale,
+                        opacity: 0.25,
+                        transition: { duration: 0.24, ease: [0.4, 0, 1, 1] as const },
+                      };
+                    }
+                    return {
+                      opacity: 0,
+                      scale: prefersReducedMotion ? 1 : 0.985,
+                      transition: {
+                        duration: prefersReducedMotion ? 0.14 : 0.18,
+                        ease: [0.4, 0, 1, 1] as const,
+                      },
+                    };
+                  },
+                }}
+                initial="openFrom"
+                animate="open"
+                exit="closeTo"
+                transition={{
+                  duration: prefersReducedMotion ? 0.16 : 0.34,
+                  ease: [0.16, 1, 0.3, 1],
+                }}
+                className="relative flex max-h-[90vh] max-w-full items-center justify-center"
+              >
+                <AnimatePresence mode="popLayout" custom={navDirection} initial={false}>
+                  <motion.div
+                    key={current.id}
+                    custom={navDirection}
+                    variants={{
+                      enter: (dir: number) =>
+                        prefersReducedMotion || dir === 0
+                          ? { opacity: 0 }
+                          : { opacity: 0, x: dir * 28, scale: 0.99 },
+                      center: { opacity: 1, x: 0, scale: 1 },
+                      exit: (dir: number) =>
+                        prefersReducedMotion || dir === 0
+                          ? { opacity: 0 }
+                          : { opacity: 0, x: -dir * 24, scale: 0.99 },
+                    }}
+                    initial="enter"
+                    animate="center"
+                    exit="exit"
+                    transition={{
+                      duration: prefersReducedMotion ? 0.15 : 0.24,
+                      ease: [0.16, 1, 0.3, 1],
+                    }}
+                    className="relative flex max-h-[90vh] max-w-full items-center justify-center"
+                  >
+                    {imageLoading && (
+                      <div
+                        aria-label="Loading photograph"
+                        className="pointer-events-none absolute inset-0 flex items-center justify-center"
+                      >
+                        <Loader2 className="h-5 w-5 animate-spin text-[#F5F3EE]/50" />
+                      </div>
+                    )}
+                    <EditorialImage
+                      src={current.src}
+                      alt={current.title}
+                      loading="eager"
+                      className="max-h-[80vh] max-w-[90vw] bg-transparent shadow-2xl"
+                      imgClassName={`max-h-[80vh] max-w-[90vw] w-auto h-auto object-contain transition-opacity duration-200 ${
+                        imageLoading ? 'opacity-0' : 'opacity-100'
+                      }`}
+                      showSeededWatermark={mode === 'proofing' && Boolean(current.isSeeded)}
+                      watermarkPreset={watermarkPreset}
+                      onImageLoad={() => setImageLoading(false)}
+                      onImageError={() => setImageLoading(false)}
+                    />
+                  </motion.div>
+                </AnimatePresence>
+              </motion.div>
+            </div>
           </div>
 
           {/* Bottom-Center Floating Rounded Action Box (Proofing Mode) */}
@@ -344,4 +590,7 @@ export function LightboxModal({
       )}
     </AnimatePresence>
   );
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(modalTree, document.body);
 }

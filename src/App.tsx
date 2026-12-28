@@ -5,6 +5,7 @@ import { ToastProvider } from './components/Toast';
 import { Navbar } from './components/Navbar';
 import { Footer } from './components/Footer';
 import { PortfolioPage } from './pages/PortfolioPage';
+import { AboutPage } from './pages/AboutPage';
 import { GalleriesDirectoryPage } from './pages/GalleriesDirectoryPage';
 import { BookingsPage } from './pages/BookingsPage';
 import { ProofingGalleryPage } from './pages/ProofingGalleryPage';
@@ -42,6 +43,7 @@ function AppShell() {
       <main className="flex-1">
         <Routes>
           <Route path="/" element={<PortfolioPage />} />
+          <Route path="/about" element={<AboutPage />} />
           <Route path="/galleries" element={<GalleriesDirectoryPage />} />
           <Route path="/bookings" element={<BookingsPage />} />
           <Route path="/g/:slug" element={<ProofingGalleryPage />} />
