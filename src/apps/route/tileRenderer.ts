@@ -1,0 +1,1045 @@
+import { draw3DVehicle } from './models3d';
+import {
+  computeRecapStats,
+  latLngToWorldPx,
+  sampleRouteAtProgress,
+  worldPxToLatLng,
+} from './parsers';
+import {
+  MAP_STYLES,
+  TRANSPORT_LABELS,
+  type AnimationConfig,
+  type MapStyleId,
+  type RoutePoint,
+  type TransportMode,
+} from './types';
+
+interface TileEntry {
+  status: 'loading' | 'loaded' | 'error';
+  img?: HTMLImageElement;
+  promise: Promise<void>;
+}
+
+const TILE_SIZE = 256;
+const tileCache = new Map<string, TileEntry>();
+const MAX_TILE_CACHE = 450;
+
+function getOrLoadTile(
+  styleId: MapStyleId,
+  z: number,
+  x: number,
+  y: number,
+  layer: 'base' | 'overlay' = 'base',
+  onLoad?: () => void
+): TileEntry {
+  const maxIdx = Math.pow(2, z);
+  const wrappedX = ((x % maxIdx) + maxIdx) % maxIdx;
+  const key = `${styleId}:${layer}/${z}/${wrappedX}/${y}`;
+  const existing = tileCache.get(key);
+  if (existing) {
+    if (existing.status === 'loading' && onLoad) {
+      existing.promise.then(onLoad, onLoad);
+    }
+    return existing;
+  }
+
+  // Keep memory bounded across long sessions
+  if (tileCache.size >= MAX_TILE_CACHE) {
+    const oldestKey = tileCache.keys().next().value;
+    if (oldestKey) tileCache.delete(oldestKey);
+  }
+
+  const style = MAP_STYLES[styleId];
+  const url =
+    layer === 'overlay'
+      ? style.getOverlayUrl?.(z, wrappedX, y)
+      : style.getTileUrl(z, wrappedX, y);
+
+  if (!url) {
+    return { status: 'error', promise: Promise.resolve() };
+  }
+
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+
+  let resolvePromise!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const entry: TileEntry = { status: 'loading', img, promise };
+  tileCache.set(key, entry);
+
+  const timeoutId = window.setTimeout(() => {
+    if (entry.status === 'loading') {
+      entry.status = 'error';
+      resolvePromise();
+    }
+  }, 4500);
+
+  img.onload = () => {
+    window.clearTimeout(timeoutId);
+    entry.status = 'loaded';
+    resolvePromise();
+    onLoad?.();
+  };
+  img.onerror = () => {
+    window.clearTimeout(timeoutId);
+    entry.status = 'error';
+    resolvePromise();
+  };
+  img.src = url;
+  return entry;
+}
+
+export interface CameraState {
+  centerLat: number;
+  centerLng: number;
+  zoom: number;
+}
+
+export interface PerspectiveProjector {
+  enabled: boolean;
+  tiltRad: number;
+  cosT: number;
+  sinT: number;
+  f: number;
+  camDist: number;
+  cx: number;
+  cy: number;
+  project: (worldDx: number, worldDy: number, altitudePx?: number) => {
+    x: number;
+    y: number;
+    scale: number;
+  };
+  inverseGroundDy: (yScreen: number) => number;
+  getMapBufferSpec: () => {
+    bufW: number;
+    bufH: number;
+    centerBufX: number;
+    centerBufY: number;
+    topWorldDy: number;
+    bottomWorldDy: number;
+  };
+}
+
+export function createProjector(
+  width: number,
+  height: number,
+  tiltDeg: number
+): PerspectiveProjector {
+  const clampedTilt = Math.max(0, Math.min(56, tiltDeg));
+  const enabled = clampedTilt > 1;
+  const tiltRad = (clampedTilt * Math.PI) / 180;
+  const cosT = Math.cos(tiltRad);
+  const sinT = Math.sin(tiltRad);
+  const f = height * 1.18;
+  const camDist = height * 1.18;
+  const cx = width / 2;
+  const cy = enabled ? height * 0.56 : height / 2;
+
+  const project = (worldDx: number, worldDy: number, altitudePx = 0) => {
+    if (!enabled) {
+      return { x: cx + worldDx, y: cy + worldDy - altitudePx, scale: 1 };
+    }
+    const yCam = worldDy * cosT - altitudePx * sinT;
+    const zCam = Math.max(40, camDist - worldDy * sinT - altitudePx * cosT);
+    const scale = f / zCam;
+    return {
+      x: cx + worldDx * scale,
+      y: cy + yCam * scale,
+      scale,
+    };
+  };
+
+  const inverseGroundDy = (yScreen: number) => {
+    if (!enabled) return yScreen - cy;
+    const dyS = yScreen - cy;
+    const denom = Math.max(24, f * cosT + dyS * sinT);
+    return (dyS * camDist) / denom;
+  };
+
+  const getMapBufferSpec = () => {
+    if (!enabled) {
+      return {
+        bufW: width,
+        bufH: height,
+        centerBufX: width / 2,
+        centerBufY: height / 2,
+        topWorldDy: -height / 2,
+        bottomWorldDy: height / 2,
+      };
+    }
+
+    // Solve exact world frustum needed at top (y=0) and bottom (y=height)
+    const rawTopDy = inverseGroundDy(0);
+    const rawBottomDy = inverseGroundDy(height);
+    const maxTopExtent = height * 2.15;
+    const maxBottomExtent = height * 0.72;
+    const topWorldDy = Math.max(-maxTopExtent, Math.min(-height * 0.3, rawTopDy));
+    const bottomWorldDy = Math.min(maxBottomExtent, Math.max(height * 0.3, rawBottomDy));
+
+    // At the top edge, perspective shrinks the map horizontally, so we need a wider buffer slice
+    const topZ = Math.max(40, camDist - topWorldDy * sinT);
+    const topScale = f / topZ;
+    const halfWorldW = Math.min(width * 1.25, (width / 2) / Math.max(0.4, topScale));
+
+    const bufW = Math.ceil(halfWorldW * 2);
+    const bufH = Math.ceil(bottomWorldDy - topWorldDy);
+    return {
+      bufW: Math.min(Math.ceil(width * 2.5), bufW),
+      bufH: Math.min(Math.ceil(height * 2.6), bufH),
+      centerBufX: Math.min(Math.ceil(width * 2.5), bufW) / 2,
+      centerBufY: -topWorldDy,
+      topWorldDy,
+      bottomWorldDy,
+    };
+  };
+
+  return {
+    enabled,
+    tiltRad,
+    cosT,
+    sinT,
+    f,
+    camDist,
+    cx,
+    cy,
+    project,
+    inverseGroundDy,
+    getMapBufferSpec,
+  };
+}
+
+let mapBufferCanvas: HTMLCanvasElement | null = null;
+function getMapBufferCanvas(w: number, h: number): HTMLCanvasElement {
+  if (!mapBufferCanvas) {
+    mapBufferCanvas = document.createElement('canvas');
+  }
+  if (mapBufferCanvas.width !== w || mapBufferCanvas.height !== h) {
+    mapBufferCanvas.width = w;
+    mapBufferCanvas.height = h;
+  }
+  return mapBufferCanvas;
+}
+
+function computeOverviewCamera(
+  points: RoutePoint[],
+  width: number,
+  height: number
+): CameraState {
+  if (points.length === 0) {
+    return { centerLat: 47.0, centerLng: 9.0, zoom: 5 };
+  }
+  if (points.length === 1) {
+    return { centerLat: points[0].lat, centerLng: points[0].lng, zoom: 9 };
+  }
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLng = Infinity;
+  let maxLng = -Infinity;
+  for (const p of points) {
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lng < minLng) minLng = p.lng;
+    if (p.lng > maxLng) maxLng = p.lng;
+  }
+
+  const padX = Math.max(48, width * 0.14);
+  const padY = Math.max(72, height * 0.18);
+  const availW = Math.max(120, width - padX * 2);
+  const availH = Math.max(120, height - padY * 2);
+
+  // Measure at zoom 0 and solve exact fitting zoom
+  const nw = latLngToWorldPx(maxLat, minLng, 0);
+  const se = latLngToWorldPx(minLat, maxLng, 0);
+  const spanX = Math.max(1e-4, Math.abs(se.x - nw.x));
+  const spanY = Math.max(1e-4, Math.abs(se.y - nw.y));
+  const zoomX = Math.log2(availW / spanX);
+  const zoomY = Math.log2(availH / spanY);
+  const zoom = Math.max(1.6, Math.min(13.5, Math.min(zoomX, zoomY)));
+
+  const centerWorld = { x: (nw.x + se.x) / 2, y: (nw.y + se.y) / 2 };
+  const center = worldPxToLatLng(centerWorld.x, centerWorld.y, 0);
+  return { centerLat: center.lat, centerLng: center.lng, zoom };
+}
+
+function smoothFollowCenter(
+  points: RoutePoint[],
+  progress: number,
+  pacingMode: AnimationConfig['pacingMode']
+): { lat: number; lng: number } {
+  const windowOffsets = [-0.04, -0.02, 0, 0.02, 0.04];
+  const weights = [0.12, 0.22, 0.32, 0.22, 0.12];
+  let lat = 0;
+  let lng = 0;
+  let totalW = 0;
+  for (let i = 0; i < windowOffsets.length; i++) {
+    const p = Math.max(0, Math.min(1, progress + windowOffsets[i]));
+    const s = sampleRouteAtProgress(points, p, pacingMode);
+    lat += s.lat * weights[i];
+    lng += s.lng * weights[i];
+    totalW += weights[i];
+  }
+  return { lat: lat / totalW, lng: lng / totalW };
+}
+
+function easeInOutCubic(t: number): number {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+export function computeCameraState(
+  points: RoutePoint[],
+  progress: number,
+  width: number,
+  height: number,
+  config: AnimationConfig
+): CameraState {
+  const overview = computeOverviewCamera(points, width, height);
+  if (config.cameraMode === 'overview' || points.length < 2) {
+    return overview;
+  }
+
+  const followPos = smoothFollowCenter(points, progress, config.pacingMode);
+  const maxStyleZoom = MAP_STYLES[config.mapStyle].maxZoom;
+  const followZoom = Math.max(overview.zoom, Math.min(maxStyleZoom, config.followZoom));
+
+  if (config.cameraMode === 'follow') {
+    return {
+      centerLat: followPos.lat,
+      centerLng: followPos.lng,
+      zoom: followZoom,
+    };
+  }
+
+  // Cinematic: glides in follow mode and smoothly pulls out to overview in the final 28%
+  const pullStart = 0.72;
+  if (progress <= pullStart) {
+    return {
+      centerLat: followPos.lat,
+      centerLng: followPos.lng,
+      zoom: followZoom,
+    };
+  }
+  const t = easeInOutCubic(Math.min(1, (progress - pullStart) / (1 - pullStart)));
+  return {
+    centerLat: followPos.lat + (overview.centerLat - followPos.lat) * t,
+    centerLng: followPos.lng + (overview.centerLng - followPos.lng) * t,
+    zoom: followZoom + (overview.zoom - followZoom) * t,
+  };
+}
+
+function getVisibleTileKeys(
+  camera: CameraState,
+  bufW: number,
+  bufH: number,
+  centerBufX: number,
+  centerBufY: number,
+  maxZoom = 16
+): { tileZ: number; tiles: Array<{ x: number; y: number; dx: number; dy: number; drawSize: number }> } {
+  const tileZ = Math.max(1, Math.min(maxZoom, Math.round(camera.zoom)));
+  const scaleFactor = Math.pow(2, camera.zoom - tileZ);
+  const drawSize = TILE_SIZE * scaleFactor;
+  const centerWorld = latLngToWorldPx(camera.centerLat, camera.centerLng, tileZ);
+
+  const leftWorld = centerBufX / scaleFactor;
+  const rightWorld = (bufW - centerBufX) / scaleFactor;
+  const topWorld = centerBufY / scaleFactor;
+  const bottomWorld = (bufH - centerBufY) / scaleFactor;
+
+  const startX = Math.floor((centerWorld.x - leftWorld) / TILE_SIZE);
+  const endX = Math.floor((centerWorld.x + rightWorld) / TILE_SIZE);
+  const startY = Math.max(0, Math.floor((centerWorld.y - topWorld) / TILE_SIZE));
+  const maxY = Math.pow(2, tileZ) - 1;
+  const endY = Math.min(maxY, Math.floor((centerWorld.y + bottomWorld) / TILE_SIZE));
+
+  const tiles: Array<{ x: number; y: number; dx: number; dy: number; drawSize: number }> = [];
+  for (let ty = startY; ty <= endY; ty++) {
+    for (let tx = startX; tx <= endX; tx++) {
+      const dx = (tx * TILE_SIZE - centerWorld.x) * scaleFactor + centerBufX;
+      const dy = (ty * TILE_SIZE - centerWorld.y) * scaleFactor + centerBufY;
+      tiles.push({ x: tx, y: ty, dx, dy, drawSize });
+    }
+  }
+  return { tileZ, tiles };
+}
+
+export async function prefetchRouteTiles(
+  points: RoutePoint[],
+  width: number,
+  height: number,
+  config: AnimationConfig,
+  onProgress?: (ratio: number) => void,
+  signal?: AbortSignal,
+  sampleCount = 24
+): Promise<void> {
+  const keys = new Map<string, { z: number; x: number; y: number }>();
+  const samples = sampleCount <= 1 ? [0] : Array.from({ length: sampleCount }, (_, i) => i / (sampleCount - 1));
+  const projector = createProjector(width, height, config.view3d ? config.tiltDeg : 0);
+  const spec = projector.getMapBufferSpec();
+
+  const style = MAP_STYLES[config.mapStyle];
+  for (const p of samples) {
+    const cam = computeCameraState(points, p, width, height, config);
+    const { tileZ, tiles } = getVisibleTileKeys(
+      cam,
+      spec.bufW,
+      spec.bufH,
+      spec.centerBufX,
+      spec.centerBufY,
+      style.maxZoom
+    );
+    for (const tile of tiles) {
+      const maxIdx = Math.pow(2, tileZ);
+      const wx = ((tile.x % maxIdx) + maxIdx) % maxIdx;
+      keys.set(`${tileZ}/${wx}/${tile.y}`, { z: tileZ, x: wx, y: tile.y });
+    }
+  }
+
+  const list = Array.from(keys.values());
+  if (list.length === 0) {
+    onProgress?.(1);
+    return;
+  }
+
+  let done = 0;
+  const concurrency = 10;
+  let index = 0;
+
+  async function worker() {
+    while (index < list.length) {
+      if (signal?.aborted) return;
+      const item = list[index++];
+      const baseEntry = getOrLoadTile(config.mapStyle, item.z, item.x, item.y, 'base');
+      if (style.getOverlayUrl) {
+        const overlayEntry = getOrLoadTile(config.mapStyle, item.z, item.x, item.y, 'overlay');
+        await Promise.all([baseEntry.promise, overlayEntry.promise]);
+      } else {
+        await baseEntry.promise;
+      }
+      done += 1;
+      onProgress?.(done / list.length);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length) }, () => worker()));
+}
+
+function projectPoint(
+  lat: number,
+  lng: number,
+  camera: CameraState,
+  projector: PerspectiveProjector,
+  altitudePx = 0
+): { x: number; y: number; scale: number } {
+  const c = latLngToWorldPx(camera.centerLat, camera.centerLng, camera.zoom);
+  const p = latLngToWorldPx(lat, lng, camera.zoom);
+  return projector.project(p.x - c.x, p.y - c.y, altitudePx);
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawTransportMarker(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  bearingDeg: number,
+  mode: TransportMode,
+  color: string,
+  scale: number
+) {
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Soft outer halo ring
+  ctx.beginPath();
+  ctx.arc(0, 0, 18 * scale, 0, Math.PI * 2);
+  ctx.fillStyle = `${color}33`;
+  ctx.fill();
+
+  if (mode === 'dot') {
+    ctx.beginPath();
+    ctx.arc(0, 0, 8 * scale, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, 0, 5.5 * scale, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // White/dark pill disc behind icon for crisp readability over any tile
+  ctx.beginPath();
+  ctx.arc(0, 0, 13.5 * scale, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.lineWidth = 2.2 * scale;
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.stroke();
+
+  if (mode === 'plane') {
+    ctx.rotate((bearingDeg * Math.PI) / 180);
+    ctx.scale(scale * 0.72, scale * 0.72);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.beginPath();
+    ctx.moveTo(0, -12);
+    ctx.lineTo(2.5, -3);
+    ctx.lineTo(11, 2);
+    ctx.lineTo(11, 5);
+    ctx.lineTo(2.5, 2.5);
+    ctx.lineTo(2, 8.5);
+    ctx.lineTo(5, 11);
+    ctx.lineTo(5, 12.5);
+    ctx.lineTo(0, 11);
+    ctx.lineTo(-5, 12.5);
+    ctx.lineTo(-5, 11);
+    ctx.lineTo(-2, 8.5);
+    ctx.lineTo(-2.5, 2.5);
+    ctx.lineTo(-11, 5);
+    ctx.lineTo(-11, 2);
+    ctx.lineTo(-2.5, -3);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.scale(scale * 0.65, scale * 0.65);
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.fillStyle = '#FFFFFF';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (mode === 'car') {
+      // Minimal front/top car glyph
+      ctx.beginPath();
+      ctx.roundRect(-8, -3, 16, 7, 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(-5.5, -3);
+      ctx.lineTo(-3.5, -7.5);
+      ctx.lineTo(3.5, -7.5);
+      ctx.lineTo(5.5, -3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(-4.5, 4.5, 2, 0, Math.PI * 2);
+      ctx.arc(4.5, 4.5, 2, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (mode === 'train') {
+      ctx.beginPath();
+      ctx.roundRect(-6, -8.5, 12, 14, 3);
+      ctx.stroke();
+      ctx.fillRect(-3.8, -5.5, 7.6, 4.5);
+      ctx.beginPath();
+      ctx.moveTo(-4, 6);
+      ctx.lineTo(-6.5, 9.5);
+      ctx.moveTo(4, 6);
+      ctx.lineTo(6.5, 9.5);
+      ctx.stroke();
+    } else if (mode === 'bike') {
+      ctx.beginPath();
+      ctx.arc(-5.5, 4, 3.6, 0, Math.PI * 2);
+      ctx.arc(5.5, 4, 3.6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-5.5, 4);
+      ctx.lineTo(-1, -2);
+      ctx.lineTo(5.5, 4);
+      ctx.moveTo(-1, -2);
+      ctx.lineTo(3, -5.5);
+      ctx.stroke();
+    } else if (mode === 'boat') {
+      ctx.beginPath();
+      ctx.moveTo(-8.5, 2);
+      ctx.lineTo(8.5, 2);
+      ctx.lineTo(5.5, 7.5);
+      ctx.lineTo(-5.5, 7.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(0, 2);
+      ctx.lineTo(0, -8);
+      ctx.lineTo(6.5, -1);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      // walk
+      ctx.beginPath();
+      ctx.arc(0, -6.5, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(0, -3.5);
+      ctx.lineTo(-1, 3);
+      ctx.lineTo(-4.5, 8.5);
+      ctx.moveTo(-1, 3);
+      ctx.lineTo(4, 8.5);
+      ctx.moveTo(-4.5, 0);
+      ctx.lineTo(4.5, -1);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+export function renderRouteFrame(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  points: RoutePoint[],
+  progress: number,
+  config: AnimationConfig,
+  onTileLoad?: () => void
+): void {
+  const style = MAP_STYLES[config.mapStyle];
+  const camera = computeCameraState(points, progress, width, height, config);
+  const scaleUnit = Math.max(0.75, Math.min(1.4, Math.min(width, height) / 720));
+  const projector = createProjector(width, height, config.view3d ? config.tiltDeg : 0);
+  const peakAltPx = projector.enabled ? Math.min(height * 0.16, 105 * scaleUnit) : 0;
+
+  // 1. Background fill
+  ctx.fillStyle = style.bgColor;
+  ctx.fillRect(0, 0, width, height);
+
+  // 2. Slippy map tiles (+ optional labels overlay), warped via analytical horizontal strips when in 3D view
+  const drawTilesToTarget = (
+    targetCtx: CanvasRenderingContext2D,
+    bufW: number,
+    bufH: number,
+    centerBufX: number,
+    centerBufY: number
+  ) => {
+    const { tileZ, tiles } = getVisibleTileKeys(camera, bufW, bufH, centerBufX, centerBufY, style.maxZoom);
+    for (const tile of tiles) {
+      const entry = getOrLoadTile(config.mapStyle, tileZ, tile.x, tile.y, 'base', onTileLoad);
+      if (entry.status === 'loaded' && entry.img) {
+        targetCtx.drawImage(
+          entry.img,
+          Math.floor(tile.dx),
+          Math.floor(tile.dy),
+          Math.ceil(tile.drawSize) + 1,
+          Math.ceil(tile.drawSize) + 1
+        );
+      }
+      if (style.getOverlayUrl) {
+        const overlayEntry = getOrLoadTile(config.mapStyle, tileZ, tile.x, tile.y, 'overlay', onTileLoad);
+        if (overlayEntry.status === 'loaded' && overlayEntry.img) {
+          targetCtx.drawImage(
+            overlayEntry.img,
+            Math.floor(tile.dx),
+            Math.floor(tile.dy),
+            Math.ceil(tile.drawSize) + 1,
+            Math.ceil(tile.drawSize) + 1
+          );
+        }
+      }
+    }
+  };
+
+  if (projector.enabled) {
+    const spec = projector.getMapBufferSpec();
+    const buf = getMapBufferCanvas(spec.bufW, spec.bufH);
+    const bctx = buf.getContext('2d');
+    if (bctx) {
+      bctx.fillStyle = style.bgColor;
+      bctx.fillRect(0, 0, spec.bufW, spec.bufH);
+      drawTilesToTarget(bctx, spec.bufW, spec.bufH, spec.centerBufX, spec.centerBufY);
+
+      const strips = 140;
+      const stripH = height / strips;
+      for (let i = 0; i < strips; i++) {
+        const dstY = i * stripH;
+        const sampleY = dstY + stripH * 0.5;
+        const worldDy0 = projector.inverseGroundDy(dstY);
+        const worldDy1 = projector.inverseGroundDy(dstY + stripH);
+        const srcY0 = spec.centerBufY + worldDy0;
+        const srcY1 = spec.centerBufY + worldDy1;
+        if (srcY1 < 0 || srcY0 >= spec.bufH) continue;
+
+        const worldDyMid = projector.inverseGroundDy(sampleY);
+        const zCam = Math.max(40, projector.camDist - worldDyMid * projector.sinT);
+        const perspScale = projector.f / zCam;
+        const srcHalfW = (width / 2) / perspScale;
+        const srcX = spec.centerBufX - srcHalfW;
+        const srcW = srcHalfW * 2;
+        const clampedSrcY = Math.max(0, srcY0);
+        const clampedSrcH = Math.max(0.5, Math.min(spec.bufH - clampedSrcY, srcY1 - clampedSrcY));
+
+        if (srcW > 1 && clampedSrcH > 0) {
+          ctx.drawImage(
+            buf,
+            srcX,
+            clampedSrcY,
+            srcW,
+            clampedSrcH,
+            0,
+            Math.floor(dstY),
+            width,
+            Math.ceil(stripH) + 1
+          );
+        }
+      }
+    }
+
+    // Subtle atmospheric horizon haze along top 16%
+    const hazeH = Math.round(height * 0.16);
+    const hazeGrad = ctx.createLinearGradient(0, 0, 0, hazeH);
+    hazeGrad.addColorStop(0, style.bgColor);
+    hazeGrad.addColorStop(0.55, style.isDark ? 'rgba(11, 11, 12, 0.45)' : 'rgba(229, 225, 216, 0.45)');
+    hazeGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = hazeGrad;
+    ctx.fillRect(0, 0, width, hazeH);
+  } else {
+    drawTilesToTarget(ctx, width, height, width / 2, height / 2);
+  }
+
+  if (points.length === 0) return;
+
+  const sampled = sampleRouteAtProgress(points, progress, config.pacingMode);
+
+  // 3. Subtle upcoming route preview line (on ground plane Z = 0)
+  if (points.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    points.forEach((p, idx) => {
+      const pt = projectPoint(p.lat, p.lng, camera, projector, 0);
+      if (idx === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.strokeStyle = style.isDark ? 'rgba(245, 243, 238, 0.16)' : 'rgba(24, 23, 21, 0.14)';
+    ctx.lineWidth = Math.max(1.5, config.lineWidth * 0.55 * scaleUnit);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Completed route trail: ground shadow for flights + elevated 3D parabolic arc for plane legs
+  if (points.length > 1 && progress > 0) {
+    const drawSegment = (
+      aLat: number,
+      aLng: number,
+      aAlt: number,
+      bLat: number,
+      bLng: number,
+      bAlt: number,
+      isPlane: boolean,
+      isGlowPass: boolean,
+      asShadow = false
+    ) => {
+      const altA = asShadow ? 0 : aAlt * peakAltPx;
+      const altB = asShadow ? 0 : bAlt * peakAltPx;
+      const pa = projectPoint(aLat, aLng, camera, projector, altA);
+      const pb = projectPoint(bLat, bLng, camera, projector, altB);
+      ctx.beginPath();
+      ctx.moveTo(pa.x, pa.y);
+      ctx.lineTo(pb.x, pb.y);
+      if (asShadow) {
+        ctx.setLineDash([6 * scaleUnit, 7 * scaleUnit]);
+        ctx.lineWidth = Math.max(1.5, config.lineWidth * 0.72 * scaleUnit);
+        ctx.strokeStyle = style.isDark ? 'rgba(0, 0, 0, 0.42)' : 'rgba(18, 20, 24, 0.24)';
+      } else {
+        ctx.setLineDash(isPlane ? [8 * scaleUnit, 7 * scaleUnit] : []);
+        const depthScale = (pa.scale + pb.scale) * 0.5;
+        ctx.lineWidth = (isGlowPass ? config.lineWidth * 2.5 : config.lineWidth) * scaleUnit * Math.max(0.65, Math.min(1.25, depthScale));
+        ctx.strokeStyle = isGlowPass ? `${config.lineColor}40` : config.lineColor;
+      }
+      ctx.lineCap = 'round';
+      ctx.stroke();
+    };
+
+    const drawTrailPass = (isGlowPass: boolean, shadowOnly = false) => {
+      for (let i = 1; i <= sampled.pointIndex; i++) {
+        const a = points[i - 1];
+        const b = points[i];
+        const isPlane = b.mode === 'plane';
+        if (shadowOnly && !isPlane) continue;
+        drawSegment(
+          a.lat,
+          a.lng,
+          a.altitudeNorm ?? 0,
+          b.lat,
+          b.lng,
+          b.altitudeNorm ?? 0,
+          isPlane,
+          isGlowPass,
+          shadowOnly
+        );
+      }
+      const lastPt = points[sampled.pointIndex];
+      const isPlane = sampled.mode === 'plane';
+      if (!shadowOnly || isPlane) {
+        drawSegment(
+          lastPt.lat,
+          lastPt.lng,
+          lastPt.altitudeNorm ?? 0,
+          sampled.lat,
+          sampled.lng,
+          sampled.altitudeNorm,
+          isPlane,
+          isGlowPass,
+          shadowOnly
+        );
+      }
+    };
+
+    ctx.save();
+    if (projector.enabled) {
+      drawTrailPass(false, true);
+    }
+    if (config.showGlow) {
+      drawTrailPass(true, false);
+    }
+    drawTrailPass(false, false);
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // 5. Named Stop Pins (with subtle 3D vertical stems) & Non-Overlapping Labels
+  if (config.showStopLabels) {
+    const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const fontSize = Math.round(13 * scaleUnit);
+    ctx.font = `600 ${fontSize}px Manrope, -apple-system, sans-serif`;
+
+    const labeledPoints = points.filter((p) => Boolean(p.label));
+    for (const stop of labeledPoints) {
+      const groundPos = projectPoint(stop.lat, stop.lng, camera, projector, 0);
+      if (groundPos.x < -30 || groundPos.x > width + 30 || groundPos.y < -30 || groundPos.y > height + 30) continue;
+
+      const reached = stop.distanceKm <= sampled.distanceKm + 0.05;
+      const pinLift = projector.enabled ? 11 * scaleUnit * Math.max(0.7, Math.min(1.2, groundPos.scale)) : 0;
+      const headY = groundPos.y - pinLift;
+
+      if (projector.enabled) {
+        ctx.beginPath();
+        ctx.moveTo(groundPos.x, groundPos.y);
+        ctx.lineTo(groundPos.x, headY);
+        ctx.strokeStyle = reached ? config.lineColor : style.isDark ? 'rgba(245,243,238,0.65)' : 'rgba(24,23,21,0.55)';
+        ctx.lineWidth = 1.6 * scaleUnit;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(groundPos.x, groundPos.y, 4 * scaleUnit, 2 * scaleUnit, 0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.fill();
+      }
+
+      ctx.beginPath();
+      ctx.arc(groundPos.x, headY, 4.5 * scaleUnit, 0, Math.PI * 2);
+      ctx.fillStyle = reached ? config.lineColor : style.isDark ? '#F5F3EE' : '#181715';
+      ctx.fill();
+      ctx.lineWidth = 1.6 * scaleUnit;
+      ctx.strokeStyle = style.isDark ? '#0B0B0C' : '#FAF8F5';
+      ctx.stroke();
+
+      const text = stop.label!.slice(0, 26);
+      const tw = ctx.measureText(text).width;
+      const padX = 8 * scaleUnit;
+      const boxW = tw + padX * 2;
+      const boxH = 22 * scaleUnit;
+      const boxX = Math.max(10, Math.min(width - boxW - 10, groundPos.x - boxW / 2));
+      const boxY = headY - boxH - 9 * scaleUnit;
+
+      const overlaps = placedBoxes.some(
+        (b) =>
+          !(boxX + boxW + 6 < b.x || boxX > b.x + b.w + 6 || boxY + boxH + 4 < b.y || boxY > b.y + b.h + 4)
+      );
+      if (!overlaps && boxY > 10 && boxY + boxH < height - 10) {
+        placedBoxes.push({ x: boxX, y: boxY, w: boxW, h: boxH });
+        ctx.fillStyle = style.isDark ? 'rgba(11, 11, 12, 0.8)' : 'rgba(250, 248, 245, 0.9)';
+        drawRoundedRect(ctx, boxX, boxY, boxW, boxH, 6 * scaleUnit);
+        ctx.fill();
+        ctx.strokeStyle = style.isDark ? 'rgba(255,255,255,0.14)' : 'rgba(24,23,21,0.12)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = style.isDark ? '#F5F3EE' : '#181715';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, boxX + boxW / 2, boxY + boxH / 2 + 0.5);
+      }
+    }
+  }
+
+  // 6. Moving 3D vehicle model (with ground shadow and elevated flight arc for planes)
+  const markerMode = config.markerMode === 'auto' ? sampled.mode : config.markerMode;
+  const activeAltPx = markerMode === 'plane' ? sampled.altitudeNorm * peakAltPx : 0;
+  const shadowPos = projectPoint(sampled.lat, sampled.lng, camera, projector, 0);
+  const markerPos = projectPoint(sampled.lat, sampled.lng, camera, projector, activeAltPx);
+
+  // Compute screen-space travel bearing so the 3D model aligns naturally on the tilted plane
+  let screenBearingDeg = sampled.bearingDeg;
+  if (points.length > 1) {
+    const prevSample = sampleRouteAtProgress(points, Math.max(0, progress - 0.008), config.pacingMode);
+    const nextSample = sampleRouteAtProgress(points, Math.min(1, progress + 0.008), config.pacingMode);
+    const pPrev = projectPoint(prevSample.lat, prevSample.lng, camera, projector, markerMode === 'plane' ? prevSample.altitudeNorm * peakAltPx : 0);
+    const pNext = projectPoint(nextSample.lat, nextSample.lng, camera, projector, markerMode === 'plane' ? nextSample.altitudeNorm * peakAltPx : 0);
+    const sdx = pNext.x - pPrev.x;
+    const sdy = pNext.y - pPrev.y;
+    if (Math.hypot(sdx, sdy) > 0.25) {
+      screenBearingDeg = ((Math.atan2(sdy, sdx) * 180) / Math.PI + 90 + 360) % 360;
+    }
+  }
+
+  const perspVehicleScale = scaleUnit * Math.max(0.78, Math.min(1.22, markerPos.scale));
+  if (config.view3d) {
+    draw3DVehicle(ctx, {
+      x: markerPos.x,
+      y: markerPos.y,
+      shadowX: shadowPos.x,
+      shadowY: shadowPos.y,
+      bearingDeg: screenBearingDeg,
+      mode: markerMode,
+      color: config.lineColor,
+      scale: perspVehicleScale,
+      altitudeNorm: markerMode === 'plane' ? sampled.altitudeNorm : 0,
+      climbPitch: markerMode === 'plane' ? sampled.climbPitch : 0,
+    });
+  } else {
+    drawTransportMarker(ctx, markerPos.x, markerPos.y, sampled.bearingDeg, markerMode, config.lineColor, scaleUnit);
+  }
+
+  // 7. Editorial floating HUD card
+  if (config.showHud) {
+    const pad = Math.round(22 * scaleUnit);
+    const titleText = config.tripTitle.trim();
+    const showDate = config.showDate && Number.isFinite(sampled.timeMs);
+    const showDist = config.showDistance;
+    const spanDays =
+      points.length > 1
+        ? (points[points.length - 1].timeMs - points[0].timeMs) / (1000 * 60 * 60 * 24)
+        : 0;
+    const dateStr = showDate
+      ? spanDays > 45 || config.pacingMode === 'calendar'
+        ? new Date(sampled.timeMs).toLocaleDateString('en-GB', {
+            month: 'short',
+            year: 'numeric',
+          })
+        : new Date(sampled.timeMs).toLocaleDateString('en-GB', {
+            day: 'numeric',
+            month: 'short',
+            year: 'numeric',
+          })
+      : '';
+    const distStr = showDist ? `${Math.round(sampled.distanceKm).toLocaleString()} km` : '';
+
+    if (titleText || dateStr || distStr) {
+      const cardPadX = Math.round(16 * scaleUnit);
+      const cardPadY = Math.round(12 * scaleUnit);
+
+      ctx.font = `500 ${Math.round(24 * scaleUnit)}px "Cormorant Garamond", Georgia, serif`;
+      const titleW = titleText ? ctx.measureText(titleText).width : 0;
+
+      ctx.font = `500 ${Math.round(13 * scaleUnit)}px "JetBrains Mono", monospace`;
+      const metaLine = [dateStr, distStr].filter(Boolean).join('  ·  ');
+      const metaW = metaLine ? ctx.measureText(metaLine).width : 0;
+
+      const cardW = Math.min(width - pad * 2, Math.max(titleW, metaW) + cardPadX * 2);
+      const cardH =
+        cardPadY * 2 + (titleText ? 26 * scaleUnit : 0) + (metaLine ? 18 * scaleUnit : 0) + (titleText && metaLine ? 6 * scaleUnit : 0);
+
+      ctx.save();
+      ctx.fillStyle = style.isDark ? 'rgba(11, 11, 12, 0.78)' : 'rgba(250, 248, 245, 0.88)';
+      drawRoundedRect(ctx, pad, pad, cardW, cardH, 12 * scaleUnit);
+      ctx.fill();
+      ctx.strokeStyle = style.isDark ? 'rgba(245, 243, 238, 0.14)' : 'rgba(24, 23, 21, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      let curY = pad + cardPadY;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      if (titleText) {
+        ctx.font = `500 ${Math.round(24 * scaleUnit)}px "Cormorant Garamond", Georgia, serif`;
+        ctx.fillStyle = style.isDark ? '#F5F3EE' : '#181715';
+        ctx.fillText(titleText, pad + cardPadX, curY, cardW - cardPadX * 2);
+        curY += 26 * scaleUnit + 6 * scaleUnit;
+      }
+      if (metaLine) {
+        ctx.font = `500 ${Math.round(13 * scaleUnit)}px "JetBrains Mono", monospace`;
+        ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.72)' : 'rgba(24, 23, 21, 0.65)';
+        ctx.fillText(metaLine, pad + cardPadX, curY, cardW - cardPadX * 2);
+      }
+      ctx.restore();
+    }
+  }
+
+  // 8. Smooth end-of-video Recap Summary Card
+  if (config.showEndCard && points.length >= 2 && progress >= 0.88) {
+    const alpha = Math.max(0, Math.min(1, (progress - 0.88) / 0.1));
+    const stats = computeRecapStats(points);
+    const pad = Math.round(22 * scaleUnit);
+    const cardW = Math.min(width - pad * 2, Math.round(420 * scaleUnit));
+    const cardH = Math.round(112 * scaleUnit);
+    const cardX = (width - cardW) / 2;
+    const cardY = height - cardH - Math.round(28 * scaleUnit);
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = style.isDark ? 'rgba(11, 11, 12, 0.86)' : 'rgba(250, 248, 245, 0.94)';
+    drawRoundedRect(ctx, cardX, cardY, cardW, cardH, 14 * scaleUnit);
+    ctx.fill();
+    ctx.strokeStyle = style.isDark ? 'rgba(245, 243, 238, 0.16)' : 'rgba(24, 23, 21, 0.12)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const cols = [
+      { value: `${stats.totalKm.toLocaleString()} km`, label: 'Distance' },
+      { value: `${stats.activeDays}`, label: stats.activeDays === 1 ? 'Day' : 'Days' },
+      { value: `${stats.farthestKm.toLocaleString()} km`, label: 'Farthest' },
+    ];
+    const colW = cardW / cols.length;
+    ctx.textAlign = 'center';
+    cols.forEach((col, idx) => {
+      const cx = cardX + colW * (idx + 0.5);
+      ctx.font = `600 ${Math.round(22 * scaleUnit)}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = style.isDark ? '#F5F3EE' : '#181715';
+      ctx.textBaseline = 'top';
+      ctx.fillText(col.value, cx, cardY + Math.round(20 * scaleUnit));
+
+      ctx.font = `500 ${Math.round(11 * scaleUnit)}px Manrope, sans-serif`;
+      ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.62)' : 'rgba(24, 23, 21, 0.58)';
+      ctx.fillText(col.label.toUpperCase(), cx, cardY + Math.round(48 * scaleUnit));
+    });
+
+    if (stats.topModes.length > 0) {
+      const modeLine = stats.topModes
+        .map((m) => `${TRANSPORT_LABELS[m.mode]} · ${m.km.toLocaleString()} km`)
+        .join('   •   ');
+      ctx.font = `500 ${Math.round(11 * scaleUnit)}px "JetBrains Mono", monospace`;
+      ctx.fillStyle = config.lineColor;
+      ctx.fillText(modeLine, width / 2, cardY + Math.round(78 * scaleUnit), cardW - 24 * scaleUnit);
+    }
+    ctx.restore();
+  }
+
+  // 9. Subtle attribution watermark (required by Esri / OSM)
+  ctx.save();
+  ctx.font = `400 ${Math.round(10 * scaleUnit)}px Manrope, sans-serif`;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.45)' : 'rgba(24, 23, 21, 0.42)';
+  ctx.fillText(style.attribution, width - 12 * scaleUnit, height - 10 * scaleUnit);
+  ctx.restore();
+}

@@ -1576,13 +1576,13 @@ function SlideStudioApp() {
       <header className="topbar">
         <div className="topbar-left">
           <Link
-            to="/"
+            to="/apps"
             className="studio-back-link"
-            title="Back to max_with_a_camera portfolio"
-            aria-label="Back to max_with_a_camera portfolio"
+            title="Back to Apps"
+            aria-label="Back to Apps"
           >
             <ArrowLeft size={14} strokeWidth={1.75} />
-            <span className="studio-site-wordmark">max_with_a_camera</span>
+            <span className="studio-site-wordmark">Apps</span>
           </Link>
           <span className="topbar-divider" aria-hidden="true" />
           <span className="brand-name">Slide Studio</span>

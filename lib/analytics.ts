@@ -48,8 +48,21 @@ export function normalizeVisitedRoute(rawPath: string): NormalizedVisitedRoute |
   if (lower === '/galleries') {
     return { path: '/galleries', section: 'Client Galleries', label: 'Client Galleries' };
   }
-  if (lower === '/studio' || lower.startsWith('/studio/')) {
-    return { path: '/studio', section: 'Slide Studio', label: 'Slide Studio' };
+  if (lower === '/apps') {
+    return { path: '/apps', section: 'Apps Hub', label: 'Apps Hub' };
+  }
+  if (lower === '/apps/studio' || lower.startsWith('/apps/studio/') || lower === '/studio' || lower.startsWith('/studio/')) {
+    return { path: '/apps/studio', section: 'Slide Studio', label: 'Slide Studio' };
+  }
+  if (lower === '/apps/route' || lower.startsWith('/apps/route/')) {
+    return { path: '/apps/route', section: 'Route Studio', label: 'Route Studio' };
+  }
+  if (lower.startsWith('/apps/')) {
+    const appSlug = pathname.slice(6).split('/')[0] || '';
+    if (SLUG_SAFE_RE.test(appSlug)) {
+      return { path: `/apps/${appSlug}`, section: 'Personal App', label: `/apps/${appSlug}` };
+    }
+    return { path: '/apps', section: 'Apps Hub', label: 'Apps Hub' };
   }
 
   if (lower.startsWith('/g/')) {

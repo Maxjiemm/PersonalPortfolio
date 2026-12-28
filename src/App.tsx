@@ -13,8 +13,10 @@ import { ProofingGalleryPage } from './pages/ProofingGalleryPage';
 import { DeliveryGalleryPage } from './pages/DeliveryGalleryPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { SharedEventPage } from './pages/SharedEventPage';
+import { AppsHubPage } from './apps/AppsHubPage';
 
 const SlideStudioPage = lazy(() => import('./studio/SlideStudioApp'));
+const RouteStudioPage = lazy(() => import('./apps/route/RouteStudioApp'));
 
 function SiteVisitTracker() {
   const location = useLocation();
@@ -35,21 +37,30 @@ function SiteVisitTracker() {
 
 function AppShell() {
   const location = useLocation();
-  const isStandaloneStudio =
-    location.pathname === '/studio' || location.pathname.startsWith('/studio/');
+  const isStandaloneApps =
+    location.pathname === '/apps' ||
+    location.pathname.startsWith('/apps/') ||
+    location.pathname === '/studio' ||
+    location.pathname.startsWith('/studio/');
 
-  if (isStandaloneStudio) {
+  if (isStandaloneApps) {
     return (
       <Suspense
         fallback={
           <div className="flex min-h-screen items-center justify-center bg-[#FAF8F5] font-serif text-xl text-[#6E685F] dark:bg-[#0B0B0C] dark:text-[#9A958C]">
-            Loading Slide Studio…
+            Loading…
           </div>
         }
       >
         <Routes>
+          <Route path="/apps" element={<AppsHubPage />} />
+          <Route path="/apps/studio" element={<SlideStudioPage />} />
+          <Route path="/apps/studio/*" element={<Navigate to="/apps/studio" replace />} />
+          <Route path="/apps/route" element={<RouteStudioPage />} />
+          <Route path="/apps/route/*" element={<Navigate to="/apps/route" replace />} />
           <Route path="/studio" element={<SlideStudioPage />} />
           <Route path="/studio/*" element={<Navigate to="/studio" replace />} />
+          <Route path="/apps/*" element={<Navigate to="/apps" replace />} />
         </Routes>
       </Suspense>
     );
