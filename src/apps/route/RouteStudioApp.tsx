@@ -36,6 +36,7 @@ import {
   computeRecapStats,
   getDemoAlpsTrip,
   getDemoYearRecap,
+  getTravelProgress,
   getUnresolvedVisitedStops,
   parseGpsFile,
   prepareAnimatedRoute,
@@ -243,8 +244,13 @@ export default function RouteStudioApp() {
   const totalDistanceKm = recapStats.totalKm;
 
   const sampledState = useMemo(
-    () => sampleRouteAtProgress(activePoints, progress, config.pacingMode),
-    [activePoints, progress, config.pacingMode]
+    () =>
+      sampleRouteAtProgress(
+        activePoints,
+        getTravelProgress(progress, config.showEndCard, activePoints.length),
+        config.pacingMode
+      ),
+    [activePoints, progress, config.showEndCard, config.pacingMode]
   );
 
   // Redraw canvas helper

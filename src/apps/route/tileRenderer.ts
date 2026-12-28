@@ -1,6 +1,7 @@
 import { draw3DVehicle } from './models3d';
 import {
   computeRecapStats,
+  getTravelProgress,
   latLngToWorldPx,
   sampleRouteAtProgress,
   worldPxToLatLng,
@@ -336,11 +337,12 @@ function buildRecapCameraCurve(
   // Pre-sample positions once so 3,000+ point tracks build the curve in a single O(N) pass
   const positions = new Array(RECAP_KEYFRAME_COUNT);
   for (let k = 0; k < RECAP_KEYFRAME_COUNT; k++) {
-    positions[k] = sampleRouteAtProgress(
-      points,
+    const travelP = getTravelProgress(
       k / (RECAP_KEYFRAME_COUNT - 1),
-      config.pacingMode
+      config.showEndCard,
+      points.length
     );
+    positions[k] = sampleRouteAtProgress(points, travelP, config.pacingMode);
   }
 
   // Exponentially-decaying geographic envelope: expands smoothly ahead of distant trips,
@@ -442,12 +444,13 @@ function buildRecapCameraCurve(
     else if (nextZ - z > maxRate) smoothed[i].zoom = nextZ - maxRate;
   }
 
-  // Final pre-island pull-out (0.74 -> 0.89): ease smoothly to exact full overview
-  const settleStart = 0.74;
+  // Slowly start zooming out near the end of all stops, finishing at full overview just after travel ends
+  const settleStart = config.showEndCard ? 0.76 : 0.82;
+  const settleEnd = config.showEndCard ? 0.9 : 1;
   for (let k = 0; k < RECAP_KEYFRAME_COUNT; k++) {
     const pNorm = k / (RECAP_KEYFRAME_COUNT - 1);
     if (pNorm >= settleStart) {
-      const t = easeInOutCubic(Math.min(1, (pNorm - settleStart) / 0.15));
+      const t = easeInOutCubic(Math.min(1, (pNorm - settleStart) / (settleEnd - settleStart)));
       smoothed[k] = {
         centerLat: smoothed[k].centerLat + (overview.centerLat - smoothed[k].centerLat) * t,
         centerLng: smoothed[k].centerLng + (overview.centerLng - smoothed[k].centerLng) * t,
@@ -470,7 +473,7 @@ function computeRecapCamera(
     return computeOverviewCamera(points, width, height);
   }
 
-  const key = `${width}x${height}:${config.pacingMode}:${config.followZoom.toFixed(1)}:${config.mapStyle}`;
+  const key = `${width}x${height}:${config.pacingMode}:${config.followZoom.toFixed(1)}:${config.mapStyle}:${config.showEndCard ? 1 : 0}`;
   let byConfig = recapCameraCache.get(points);
   if (!byConfig) {
     byConfig = new Map<string, CameraState[]>();
@@ -536,7 +539,8 @@ export function computeCameraState(
     return computeRecapCamera(points, progress, width, height, config);
   }
 
-  const followPos = smoothFollowCenter(points, progress, config.pacingMode);
+  const travelP = getTravelProgress(progress, config.showEndCard, points.length);
+  const followPos = smoothFollowCenter(points, travelP, config.pacingMode);
   const maxStyleZoom = MAP_STYLES[config.mapStyle].maxZoom;
   const followZoom = Math.max(overview.zoom, Math.min(maxStyleZoom, config.followZoom));
 
@@ -548,8 +552,9 @@ export function computeCameraState(
     };
   }
 
-  // Cinematic: glides in follow mode and smoothly pulls out to overview in the final 28%
-  const pullStart = 0.72;
+  // Cinematic: glides in follow mode and slowly pulls out near the end of all stops
+  const pullStart = config.showEndCard ? 0.76 : 0.78;
+  const pullEnd = config.showEndCard ? 0.9 : 1;
   if (progress <= pullStart) {
     return {
       centerLat: followPos.lat,
@@ -557,7 +562,7 @@ export function computeCameraState(
       zoom: followZoom,
     };
   }
-  const t = easeInOutCubic(Math.min(1, (progress - pullStart) / (1 - pullStart)));
+  const t = easeInOutCubic(Math.min(1, (progress - pullStart) / (pullEnd - pullStart)));
   return {
     centerLat: followPos.lat + (overview.centerLat - followPos.lat) * t,
     centerLng: followPos.lng + (overview.centerLng - followPos.lng) * t,
@@ -952,7 +957,8 @@ export function renderRouteFrame(
 
   if (points.length === 0) return;
 
-  const sampled = sampleRouteAtProgress(points, progress, config.pacingMode);
+  const travelProgress = getTravelProgress(progress, config.showEndCard, points.length);
+  const sampled = sampleRouteAtProgress(points, travelProgress, config.pacingMode);
 
   // 3. Subtle upcoming route preview line (on ground plane Z = 0, stride-sampled for 1,000+ pts)
   if (points.length > 1) {
@@ -984,7 +990,7 @@ export function renderRouteFrame(
   }
 
   // 4. Completed route trail: batched ground polylines for high FPS + elevated 3D parabolic arcs for planes
-  if (points.length > 1 && progress > 0) {
+  if (points.length > 1 && travelProgress > 0) {
     const drawTrailPass = (isGlowPass: boolean, shadowOnly = false) => {
       const maxIdx = Math.min(points.length - 1, sampled.pointIndex);
       const baseWidth = (isGlowPass ? config.lineWidth * 2.5 : config.lineWidth) * scaleUnit;
@@ -1192,8 +1198,8 @@ export function renderRouteFrame(
   // Compute screen-space travel bearing so the 3D model aligns naturally on the tilted plane
   let screenBearingDeg = sampled.bearingDeg;
   if (points.length > 1) {
-    const prevSample = sampleRouteAtProgress(points, Math.max(0, progress - 0.008), config.pacingMode);
-    const nextSample = sampleRouteAtProgress(points, Math.min(1, progress + 0.008), config.pacingMode);
+    const prevSample = sampleRouteAtProgress(points, Math.max(0, travelProgress - 0.008), config.pacingMode);
+    const nextSample = sampleRouteAtProgress(points, Math.min(1, travelProgress + 0.008), config.pacingMode);
     const pPrev = projectPoint(prevSample.lat, prevSample.lng, camera, projector, markerMode === 'plane' ? prevSample.altitudeNorm * peakAltPx : 0);
     const pNext = projectPoint(nextSample.lat, nextSample.lng, camera, projector, markerMode === 'plane' ? nextSample.altitudeNorm * peakAltPx : 0);
     const sdx = pNext.x - pPrev.x;
@@ -1221,10 +1227,10 @@ export function renderRouteFrame(
     drawTransportMarker(ctx, markerPos.x, markerPos.y, sampled.bearingDeg, markerMode, config.lineColor, scaleUnit);
   }
 
-  // End-of-recap transition factor (darkens map & unveils centered stats island after full overview lands)
+  // End-of-recap transition factor: only starts AFTER all traveling finishes (0.88) & overview lands (0.90)
   const endT =
-    config.showEndCard && points.length >= 2 && progress >= 0.88
-      ? easeInOutCubic(Math.max(0, Math.min(1, (progress - 0.88) / 0.1)))
+    config.showEndCard && points.length >= 2 && progress >= 0.9
+      ? easeInOutCubic(Math.max(0, Math.min(1, (progress - 0.9) / 0.08)))
       : 0;
 
   // 7. Editorial floating HUD card (gracefully fades out as the centered island appears)

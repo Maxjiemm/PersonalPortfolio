@@ -1014,6 +1014,18 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
   };
 }
 
+export const END_CARD_TRAVEL_END = 0.88;
+
+export function getTravelProgress(
+  progress: number,
+  showEndCard: boolean,
+  pointCount: number
+): number {
+  const clamped = Math.max(0, Math.min(1, progress));
+  if (!showEndCard || pointCount < 2) return clamped;
+  return Math.min(1, clamped / END_CARD_TRAVEL_END);
+}
+
 export function sampleRouteAtProgress(
   points: RoutePoint[],
   progress: number,
