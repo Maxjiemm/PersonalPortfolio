@@ -4,6 +4,7 @@ import {
   isGenericVisitLabel,
   matchCountryForCity,
   matchExactVisitedCity,
+  matchFlagCodeForPoint,
 } from './cityLookup';
 import type {
   ManualStop,
@@ -943,6 +944,7 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
       farthestKm: 0,
       citiesVisited: 0,
       countriesVisited: 0,
+      visitedFlags: [],
       topModes: [],
     };
   }
@@ -951,6 +953,8 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
   const daySet = new Set<string>();
   const citySet = new Set<string>();
   const countrySet = new Set<string>();
+  const flagOrder: string[] = [];
+  const flagSet = new Set<string>();
   const modeKm = new Map<TransportMode, number>();
   let farthestKm = 0;
   let farthestPt = origin;
@@ -965,6 +969,11 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
     if (pt.isVisit === true || Boolean(pt.label)) {
       const country = matchCountryForCity(pt.label, pt.lat, pt.lng);
       if (country) countrySet.add(country.toLowerCase());
+      const flag = matchFlagCodeForPoint(pt.label, pt.lat, pt.lng);
+      if (flag && !flagSet.has(flag)) {
+        flagSet.add(flag);
+        flagOrder.push(flag);
+      }
     }
 
     const fromOrigin = haversineKm(origin, pt);
@@ -1018,6 +1027,7 @@ export function computeRecapStats(points: RoutePoint[]): RecapStats {
     farthestCity,
     citiesVisited: citySet.size,
     countriesVisited: countrySet.size,
+    visitedFlags: flagOrder,
     topModes,
   };
 }

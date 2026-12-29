@@ -1,3 +1,4 @@
+import { drawMiniFlag } from './flags';
 import { draw3DVehicle } from './models3d';
 import {
   computeRecapStats,
@@ -8,7 +9,6 @@ import {
 } from './parsers';
 import {
   MAP_STYLES,
-  TRANSPORT_LABELS,
   type AnimationConfig,
   type MapStyleId,
   type RecapStats,
@@ -24,7 +24,7 @@ interface TileEntry {
 
 const TILE_SIZE = 256;
 const tileCache = new Map<string, TileEntry>();
-const MAX_TILE_CACHE = 450;
+const MAX_TILE_CACHE = 1200;
 
 function getOrLoadTile(
   styleId: MapStyleId,
@@ -900,14 +900,21 @@ export function renderRouteFrame(
 
   if (projector.enabled) {
     const spec = projector.getMapBufferSpec();
-    const buf = getMapBufferCanvas(spec.bufW, spec.bufH);
+    const bufScale = 0.65;
+    const scaledW = Math.max(64, Math.round(spec.bufW * bufScale));
+    const scaledH = Math.max(64, Math.round(spec.bufH * bufScale));
+    const buf = getMapBufferCanvas(scaledW, scaledH);
     const bctx = buf.getContext('2d');
     if (bctx) {
       bctx.fillStyle = style.bgColor;
-      bctx.fillRect(0, 0, spec.bufW, spec.bufH);
+      bctx.fillRect(0, 0, scaledW, scaledH);
+      bctx.save();
+      bctx.scale(bufScale, bufScale);
       drawTilesToTarget(bctx, spec.bufW, spec.bufH, spec.centerBufX, spec.centerBufY);
+      bctx.restore();
 
-      const strips = 140;
+      ctx.imageSmoothingEnabled = true;
+      const strips = 64;
       const stripH = height / strips;
       for (let i = 0; i < strips; i++) {
         const dstY = i * stripH;
@@ -922,17 +929,19 @@ export function renderRouteFrame(
         const zCam = Math.max(40, projector.camDist - worldDyMid * projector.sinT);
         const perspScale = projector.f / zCam;
         const srcHalfW = (width / 2) / perspScale;
-        const srcX = spec.centerBufX - srcHalfW;
-        const srcW = srcHalfW * 2;
-        const clampedSrcY = Math.max(0, srcY0);
-        const clampedSrcH = Math.max(0.5, Math.min(spec.bufH - clampedSrcY, srcY1 - clampedSrcY));
+        const rawSrcX = (spec.centerBufX - srcHalfW) * bufScale;
+        const rawSrcW = srcHalfW * 2 * bufScale;
+        const clampedSrcX = Math.max(0, Math.min(scaledW - 1, rawSrcX));
+        const clampedSrcW = Math.max(0, Math.min(scaledW - clampedSrcX, rawSrcW));
+        const clampedSrcY = Math.max(0, Math.min(scaledH - 1, srcY0 * bufScale));
+        const clampedSrcH = Math.max(0, Math.min(scaledH - clampedSrcY, (srcY1 - srcY0) * bufScale));
 
-        if (srcW > 1 && clampedSrcH > 0) {
+        if (clampedSrcW > 0.5 && clampedSrcH > 0.5) {
           ctx.drawImage(
             buf,
-            srcX,
+            clampedSrcX,
             clampedSrcY,
-            srcW,
+            clampedSrcW,
             clampedSrcH,
             0,
             Math.floor(dstY),
@@ -1325,7 +1334,21 @@ export function renderRouteFrame(
 
     // Island geometry with gentle slide-up + scale-in
     const cardW = Math.min(width - Math.round(44 * scaleUnit), Math.round(440 * scaleUnit));
-    const cardH = Math.round((stats.topModes.length > 0 ? 310 : 272) * scaleUnit);
+    const flagW = Math.round(24 * scaleUnit);
+    const flagH = Math.round(16 * scaleUnit);
+    const flagGapX = Math.round(9 * scaleUnit);
+    const flagGapY = Math.round(8 * scaleUnit);
+    const maxPerRow = Math.max(4, Math.floor((cardW - 44 * scaleUnit + flagGapX) / (flagW + flagGapX)));
+    const maxVisibleFlags = maxPerRow * 2;
+    const totalFlags = stats.visitedFlags.length;
+    const overflowCount = totalFlags > maxVisibleFlags ? totalFlags - (maxVisibleFlags - 1) : 0;
+    const visibleFlags =
+      overflowCount > 0 ? stats.visitedFlags.slice(0, maxVisibleFlags - 1) : stats.visitedFlags;
+    const slotCount = visibleFlags.length + (overflowCount > 0 ? 1 : 0);
+    const flagRowCount = slotCount === 0 ? 0 : Math.min(2, Math.ceil(slotCount / maxPerRow));
+    const cardH = Math.round(
+      (flagRowCount === 0 ? 272 : flagRowCount === 1 ? 316 : 340) * scaleUnit
+    );
     const offsetY = (1 - endT) * 20 * scaleUnit;
     const cardScale = 0.95 + 0.05 * endT;
 
@@ -1426,14 +1449,38 @@ export function renderRouteFrame(
       ctx.fillText(col.label, cx, divY + 46 * scaleUnit, colW - 8 * scaleUnit);
     });
 
-    // Bottom Transport Mode Breakdown
-    if (stats.topModes.length > 0) {
-      const modeLine = stats.topModes
-        .map((m) => `${TRANSPORT_LABELS[m.mode]} · ${m.km.toLocaleString()} km`)
-        .join('   •   ');
-      ctx.font = `500 ${Math.round(11 * scaleUnit)}px "JetBrains Mono", monospace`;
-      ctx.fillStyle = config.lineColor;
-      ctx.fillText(modeLine, 0, divY + 86 * scaleUnit, cardW - 36 * scaleUnit);
+    // Bottom Visited Country / Region Flags (Canary Islands 'IC' for Tenerife, etc.)
+    if (slotCount > 0) {
+      const startY = divY + 84 * scaleUnit;
+      const items: Array<{ kind: 'flag'; code: string } | { kind: 'more'; count: number }> = [
+        ...visibleFlags.map((code) => ({ kind: 'flag' as const, code })),
+        ...(overflowCount > 0 ? [{ kind: 'more' as const, count: overflowCount }] : []),
+      ];
+
+      for (let row = 0; row < flagRowCount; row++) {
+        const rowItems = items.slice(row * maxPerRow, (row + 1) * maxPerRow);
+        const rowW = rowItems.length * flagW + (rowItems.length - 1) * flagGapX;
+        const rowStartX = -rowW / 2;
+        const ry = startY + row * (flagH + flagGapY);
+
+        rowItems.forEach((item, idx) => {
+          const fx = rowStartX + idx * (flagW + flagGapX);
+          if (item.kind === 'flag') {
+            drawMiniFlag(ctx, item.code, fx, ry, flagW, flagH, 3 * scaleUnit);
+          } else {
+            ctx.fillStyle = 'rgba(245, 243, 238, 0.14)';
+            drawRoundedRect(ctx, fx, ry, flagW, flagH, 3 * scaleUnit);
+            ctx.fill();
+            ctx.font = `600 ${Math.round(9 * scaleUnit)}px "JetBrains Mono", monospace`;
+            ctx.fillStyle = '#F5F3EE';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(`+${item.count}`, fx + flagW / 2, ry + flagH / 2 + 0.5);
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+          }
+        });
+      }
     }
 
     ctx.restore();

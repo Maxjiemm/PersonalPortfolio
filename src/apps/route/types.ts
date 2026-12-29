@@ -20,6 +20,7 @@ export interface RecapStats {
   farthestCity?: string;
   citiesVisited: number;
   countriesVisited: number;
+  visitedFlags: string[];
   topModes: Array<{ mode: TransportMode; km: number }>;
 }
 

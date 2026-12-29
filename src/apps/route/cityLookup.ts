@@ -1,7 +1,10 @@
+import { COUNTRY_NAME_TO_CODE } from './flags';
+
 const EARTH_RADIUS_KM = 6371;
 const DEG_TO_RAD = Math.PI / 180;
 const CITY_CACHE_STORAGE_KEY = 'route_studio_city_cache_v1';
 const COUNTRY_CACHE_STORAGE_KEY = 'route_studio_country_cache_v1';
+const COUNTRY_CODE_CACHE_STORAGE_KEY = 'route_studio_country_code_cache_v1';
 
 export interface CityEntry {
   name: string;
@@ -14,6 +17,7 @@ export interface CityEntry {
 
 const memoryCityCache = new Map<string, string>();
 const memoryCountryCache = new Map<string, string>();
+const memoryCountryCodeCache = new Map<string, string>();
 let storageLoaded = false;
 
 function distKm(a: { lat: number; lng: number }, b: { lat: number; lng: number }): number {
@@ -349,12 +353,40 @@ export function findBigCitiesAlongLeg(
   return picked;
 }
 
+const CANARY_NAME_TOKENS = [
+  'tenerife',
+  'granadilla',
+  'las palmas',
+  'gran canaria',
+  'lanzarote',
+  'fuerteventura',
+  'la palma',
+  'la gomera',
+  'el hierro',
+  'arona',
+  'adeje',
+  'puerto de la cruz',
+  'san cristobal de la laguna',
+  'san cristóbal de la laguna',
+  'santa cruz de tenerife',
+  'canary islands',
+];
+
+function isInCanaryIslands(lat: number, lng: number, cityName?: string): boolean {
+  if (lat >= 27.5 && lat <= 29.5 && lng >= -18.5 && lng <= -13.2) return true;
+  if (!cityName) return false;
+  const lower = cityName.trim().toLowerCase();
+  return CANARY_NAME_TOKENS.some((tok) => lower.includes(tok));
+}
+
 export function matchCountryForCity(
   cityName: string | undefined,
   lat: number,
   lng: number
 ): string | undefined {
   ensureStorageLoaded();
+  if (isInCanaryIslands(lat, lng, cityName)) return 'Spain';
+
   if (cityName) {
     const lower = cityName.trim().toLowerCase();
     const byName = MAJOR_CITIES.find((c) => c.name.toLowerCase() === lower);
@@ -374,6 +406,22 @@ export function matchCountryForCity(
     }
   }
   return bestCountry;
+}
+
+export function matchFlagCodeForPoint(
+  cityName: string | undefined,
+  lat: number,
+  lng: number
+): string | undefined {
+  ensureStorageLoaded();
+  if (isInCanaryIslands(lat, lng, cityName)) return 'IC';
+
+  const cachedCode = memoryCountryCodeCache.get(coordCacheKey(lat, lng));
+  if (cachedCode) return cachedCode;
+
+  const country = matchCountryForCity(cityName, lat, lng);
+  if (!country) return undefined;
+  return COUNTRY_NAME_TO_CODE[country.trim().toLowerCase()];
 }
 
 function ensureStorageLoaded(): void {
@@ -399,6 +447,17 @@ function ensureStorageLoaded(): void {
         for (const [k, v] of Object.entries(parsed)) {
           if (typeof v === 'string' && v.trim()) {
             memoryCountryCache.set(k, v.trim());
+          }
+        }
+      }
+    }
+    const rawCodes = window.sessionStorage.getItem(COUNTRY_CODE_CACHE_STORAGE_KEY);
+    if (rawCodes) {
+      const parsed = JSON.parse(rawCodes) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object') {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v.trim()) {
+            memoryCountryCodeCache.set(k, v.trim().toUpperCase());
           }
         }
       }
@@ -429,6 +488,23 @@ function saveCachedCountry(key: string, country: string): void {
       out[k] = v;
     });
     window.sessionStorage.setItem(COUNTRY_CACHE_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function saveCachedCountryCode(key: string, code: string): void {
+  ensureStorageLoaded();
+  const upper = code.trim().toUpperCase();
+  if (!key || !upper) return;
+  memoryCountryCodeCache.set(key, upper);
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const out: Record<string, string> = {};
+    memoryCountryCodeCache.forEach((v, k) => {
+      out[k] = v;
+    });
+    window.sessionStorage.setItem(COUNTRY_CODE_CACHE_STORAGE_KEY, JSON.stringify(out));
   } catch {
     // Ignore storage errors
   }
@@ -471,6 +547,9 @@ export async function resolveCityNameViaNominatim(
     const addr = data.address;
     if (typeof addr?.country === 'string' && addr.country.trim()) {
       saveCachedCountry(key, addr.country.trim());
+    }
+    if (typeof addr?.country_code === 'string' && addr.country_code.trim()) {
+      saveCachedCountryCode(key, addr.country_code.trim());
     }
     const picked =
       addr?.city ||
