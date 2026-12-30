@@ -153,7 +153,8 @@ export interface MapStyleSpec {
 }
 
 /**
- * Verified zero-API-key, CORS-enabled (Access-Control-Allow-Origin: *) Esri ArcGIS tiles.
+ * Verified zero-API-key, CORS-enabled (Access-Control-Allow-Origin: *) label-free Esri ArcGIS tiles.
+ * All map labels (countries & ambient cities) are drawn as crisp constant-screen-size vector text.
  * Note: Esri tile URL order is /{z}/{y}/{x}.
  */
 export const MAP_STYLES: Record<MapStyleId, MapStyleSpec> = {
@@ -161,21 +162,21 @@ export const MAP_STYLES: Record<MapStyleId, MapStyleSpec> = {
     id: 'voyager',
     label: 'Travel',
     isDark: false,
-    bgColor: '#E5E1D8',
-    attribution: '© Esri · OpenStreetMap',
-    maxZoom: 16,
+    bgColor: '#DCE5EA',
+    attribution: '© Esri Terrain',
+    maxZoom: 13,
     getTileUrl: (z, x, y) =>
-      `https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/${z}/${y}/${x}`,
+      `https://server.arcgisonline.com/ArcGIS/rest/services/World_Terrain_Base/MapServer/tile/${z}/${y}/${x}`,
   },
   atlas: {
     id: 'atlas',
     label: 'Atlas',
     isDark: false,
-    bgColor: '#DFD8C6',
-    attribution: '© National Geographic · Esri',
-    maxZoom: 12,
+    bgColor: '#C8DCE4',
+    attribution: '© Esri Ocean & Relief',
+    maxZoom: 16,
     getTileUrl: (z, x, y) =>
-      `https://server.arcgisonline.com/ArcGIS/rest/services/NatGeo_World_Map/MapServer/tile/${z}/${y}/${x}`,
+      `https://server.arcgisonline.com/ArcGIS/rest/services/Ocean/World_Ocean_Base/MapServer/tile/${z}/${y}/${x}`,
   },
   dark: {
     id: 'dark',
@@ -186,8 +187,6 @@ export const MAP_STYLES: Record<MapStyleId, MapStyleSpec> = {
     maxZoom: 15,
     getTileUrl: (z, x, y) =>
       `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/${z}/${y}/${x}`,
-    getOverlayUrl: (z, x, y) =>
-      `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/${z}/${y}/${x}`,
   },
   light: {
     id: 'light',
@@ -198,8 +197,6 @@ export const MAP_STYLES: Record<MapStyleId, MapStyleSpec> = {
     maxZoom: 15,
     getTileUrl: (z, x, y) =>
       `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/${z}/${y}/${x}`,
-    getOverlayUrl: (z, x, y) =>
-      `https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Reference/MapServer/tile/${z}/${y}/${x}`,
   },
   satellite: {
     id: 'satellite',

@@ -1,3 +1,4 @@
+import { COUNTRY_LABEL_ANCHORS, MAJOR_CITIES } from './cityLookup';
 import { drawMiniFlag } from './flags';
 import { draw3DVehicle } from './models3d';
 import {
@@ -11,6 +12,7 @@ import {
   MAP_STYLES,
   type AnimationConfig,
   type MapStyleId,
+  type MapStyleSpec,
   type RecapStats,
   type RoutePoint,
   type TransportMode,
@@ -844,6 +846,120 @@ function drawTransportMarker(
   ctx.restore();
 }
 
+function drawVectorMapLabels(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  camera: CameraState,
+  projector: PerspectiveProjector,
+  style: MapStyleSpec,
+  scaleUnit: number,
+  routeStops: RoutePoint[]
+) {
+  const topCutoff = projector.enabled ? height * 0.14 : 14;
+  const margin = 14;
+  const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+
+  const stopPositions: Array<{ x: number; y: number; name: string }> = [];
+  for (const s of routeStops) {
+    if (!s.label) continue;
+    const p = projectPoint(s.lat, s.lng, camera, projector, 0);
+    stopPositions.push({ x: p.x, y: p.y, name: s.label.trim().toLowerCase() });
+  }
+
+  const overlapsExisting = (x: number, y: number, w: number, h: number) =>
+    placedBoxes.some(
+      (b) => !(x + w + 8 < b.x || x > b.x + b.w + 8 || y + h + 5 < b.y || y > b.y + b.h + 5)
+    );
+
+  const haloColor = style.isDark ? 'rgba(11, 13, 18, 0.72)' : 'rgba(248, 246, 241, 0.82)';
+
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineJoin = 'round';
+
+  // Country labels: constant screen font size, fade out cleanly when zoomed close
+  if (camera.zoom <= 7.2) {
+    const fade = camera.zoom <= 6.2 ? 1 : Math.max(0, (7.2 - camera.zoom) / 1);
+    const fontSize = Math.round(10.5 * scaleUnit);
+    ctx.font = `600 ${fontSize}px Manrope, -apple-system, sans-serif`;
+    ctx.lineWidth = 2.5 * scaleUnit;
+    ctx.strokeStyle = haloColor;
+    ctx.fillStyle = style.isDark
+      ? `rgba(245, 243, 238, ${(0.44 * fade).toFixed(3)})`
+      : `rgba(28, 30, 34, ${(0.42 * fade).toFixed(3)})`;
+
+    for (const c of COUNTRY_LABEL_ANCHORS) {
+      const pos = projectPoint(c.lat, c.lng, camera, projector, 0);
+      if (pos.x < margin || pos.x > width - margin || pos.y < topCutoff || pos.y > height - margin) {
+        continue;
+      }
+      const text = c.name.toUpperCase();
+      const tw = ctx.measureText(text).width;
+      const th = fontSize + 2;
+      const bx = pos.x - tw / 2;
+      const by = pos.y - th / 2;
+      if (bx < margin || bx + tw > width - margin || overlapsExisting(bx, by, tw, th)) continue;
+
+      placedBoxes.push({ x: bx, y: by, w: tw, h: th });
+      ctx.save();
+      ctx.globalAlpha = fade;
+      ctx.strokeText(text, pos.x, pos.y);
+      ctx.restore();
+      ctx.fillText(text, pos.x, pos.y);
+    }
+  }
+
+  // Ambient context city labels: constant screen font size, revealed progressively by zoom
+  if (camera.zoom >= 4.8) {
+    const tier1Alpha = Math.min(1, (camera.zoom - 4.8) / 0.6);
+    const tier2Alpha = camera.zoom >= 7.2 ? Math.min(1, (camera.zoom - 7.2) / 0.6) : 0;
+    const fontSize = Math.round(11 * scaleUnit);
+    ctx.font = `500 ${fontSize}px Manrope, -apple-system, sans-serif`;
+    ctx.lineWidth = 2.4 * scaleUnit;
+    ctx.strokeStyle = haloColor;
+
+    for (const city of MAJOR_CITIES) {
+      const alpha = city.tier === 1 ? tier1Alpha : tier2Alpha;
+      if (alpha <= 0.02) continue;
+      const pos = projectPoint(city.lat, city.lng, camera, projector, 0);
+      if (pos.x < margin || pos.x > width - margin || pos.y < topCutoff || pos.y > height - margin) {
+        continue;
+      }
+      const lowerName = city.name.trim().toLowerCase();
+      const nearStop = stopPositions.some(
+        (sp) =>
+          sp.name === lowerName ||
+          Math.hypot(sp.x - pos.x, sp.y - pos.y) < 44 * scaleUnit
+      );
+      if (nearStop) continue;
+
+      const tw = ctx.measureText(city.name).width;
+      const th = fontSize + 4;
+      const bx = pos.x - tw / 2;
+      const by = pos.y - th - 3 * scaleUnit;
+      if (bx < margin || bx + tw > width - margin || by < topCutoff || overlapsExisting(bx, by, tw, th)) {
+        continue;
+      }
+
+      placedBoxes.push({ x: bx, y: by, w: tw, h: th });
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 1.8 * scaleUnit, 0, Math.PI * 2);
+      ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.45)' : 'rgba(28, 30, 34, 0.42)';
+      ctx.fill();
+      ctx.strokeText(city.name, pos.x, pos.y - 6 * scaleUnit);
+      ctx.fillStyle = style.isDark ? 'rgba(245, 243, 238, 0.64)' : 'rgba(28, 30, 34, 0.62)';
+      ctx.fillText(city.name, pos.x, pos.y - 6 * scaleUnit);
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+}
+
 export function renderRouteFrame(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -963,6 +1079,9 @@ export function renderRouteFrame(
   } else {
     drawTilesToTarget(ctx, width, height, width / 2, height / 2);
   }
+
+  // Constant-screen-size vector map labels (countries & ambient cities — never stretch on zoom)
+  drawVectorMapLabels(ctx, width, height, camera, projector, style, scaleUnit, points);
 
   if (points.length === 0) return;
 

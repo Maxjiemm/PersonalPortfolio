@@ -67,6 +67,53 @@ export function isGenericVisitLabel(label?: string): boolean {
   return false;
 }
 
+export const COUNTRY_LABEL_ANCHORS: Array<{ name: string; lat: number; lng: number }> = [
+  { name: 'Netherlands', lat: 52.32, lng: 5.58 },
+  { name: 'Belgium', lat: 50.64, lng: 4.66 },
+  { name: 'Germany', lat: 51.16, lng: 10.45 },
+  { name: 'France', lat: 46.6, lng: 2.4 },
+  { name: 'Switzerland', lat: 46.82, lng: 8.23 },
+  { name: 'Austria', lat: 47.52, lng: 14.55 },
+  { name: 'Italy', lat: 42.83, lng: 12.83 },
+  { name: 'Spain', lat: 40.2, lng: -3.7 },
+  { name: 'Portugal', lat: 39.6, lng: -8.1 },
+  { name: 'United Kingdom', lat: 54.0, lng: -2.2 },
+  { name: 'Ireland', lat: 53.4, lng: -8.1 },
+  { name: 'Denmark', lat: 56.1, lng: 9.5 },
+  { name: 'Norway', lat: 62.0, lng: 9.2 },
+  { name: 'Sweden', lat: 62.5, lng: 15.5 },
+  { name: 'Finland', lat: 63.0, lng: 26.0 },
+  { name: 'Iceland', lat: 64.9, lng: -18.5 },
+  { name: 'Poland', lat: 52.1, lng: 19.3 },
+  { name: 'Czechia', lat: 49.8, lng: 15.5 },
+  { name: 'Slovakia', lat: 48.7, lng: 19.6 },
+  { name: 'Hungary', lat: 47.1, lng: 19.5 },
+  { name: 'Slovenia', lat: 46.15, lng: 14.9 },
+  { name: 'Croatia', lat: 45.1, lng: 15.6 },
+  { name: 'Bosnia', lat: 44.0, lng: 17.8 },
+  { name: 'Serbia', lat: 44.2, lng: 20.8 },
+  { name: 'Romania', lat: 45.9, lng: 24.9 },
+  { name: 'Bulgaria', lat: 42.7, lng: 25.4 },
+  { name: 'Greece', lat: 39.1, lng: 22.1 },
+  { name: 'Turkey', lat: 39.1, lng: 34.0 },
+  { name: 'Ukraine', lat: 49.0, lng: 31.4 },
+  { name: 'Morocco', lat: 32.1, lng: -6.2 },
+  { name: 'Algeria', lat: 32.5, lng: 2.8 },
+  { name: 'Tunisia', lat: 34.5, lng: 9.5 },
+  { name: 'Libya', lat: 29.5, lng: 16.5 },
+  { name: 'Egypt', lat: 27.0, lng: 30.5 },
+  { name: 'Canary Islands', lat: 28.45, lng: -15.9 },
+  { name: 'United States', lat: 39.5, lng: -98.3 },
+  { name: 'Canada', lat: 56.0, lng: -106.0 },
+  { name: 'Mexico', lat: 23.6, lng: -102.5 },
+  { name: 'Brazil', lat: -10.5, lng: -51.9 },
+  { name: 'Japan', lat: 36.2, lng: 138.2 },
+  { name: 'South Korea', lat: 36.4, lng: 127.8 },
+  { name: 'Thailand', lat: 15.5, lng: 101.0 },
+  { name: 'Australia', lat: -25.3, lng: 133.8 },
+  { name: 'South Africa', lat: -29.0, lng: 24.5 },
+];
+
 /**
  * Curated database of European, Dutch, Alpine, Mediterranean, and global major cities.
  * Tier 1 = major big cities used for corridor pass-through waypoints on simplified routes.
