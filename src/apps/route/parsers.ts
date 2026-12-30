@@ -241,6 +241,22 @@ function parseE7Location(obj: Record<string, unknown> | undefined): { lat: numbe
   return null;
 }
 
+function applyPlaneWindows(
+  points: RawTrackPoint[],
+  windows: Array<{ startMs: number; endMs: number }>
+): void {
+  if (windows.length === 0) return;
+  for (const pt of points) {
+    if (pt.mode === 'plane') continue;
+    for (const w of windows) {
+      if (pt.timeMs > w.startMs && pt.timeMs <= w.endMs + 5 * 60_000) {
+        pt.mode = 'plane';
+        break;
+      }
+    }
+  }
+}
+
 export function parseGpsFile(filename: string, text: string): ParsedTrackResult {
   const lower = filename.toLowerCase();
   if (lower.endsWith('.gpx') || text.trimStart().startsWith('<?xml') || text.includes('<gpx')) {
@@ -255,6 +271,7 @@ export function parseGpsFile(filename: string, text: string): ParsedTrackResult 
   }
 
   const points: RawTrackPoint[] = [];
+  const planeWindows: Array<{ startMs: number; endMs: number }> = [];
 
   // Format 1: New on-device Google Maps Timeline export (semanticSegments[])
   if (Array.isArray(data.semanticSegments)) {
@@ -266,6 +283,9 @@ export function parseGpsFile(filename: string, text: string): ParsedTrackResult 
       const activity = seg.activity as Record<string, unknown> | undefined;
       const topCandidate = activity?.topCandidate as Record<string, unknown> | undefined;
       const mode = activity ? mapGoogleActivityToMode(topCandidate?.type) : 'car';
+      if (activity && mode === 'plane' && segEnd >= segStart) {
+        planeWindows.push({ startMs: segStart, endMs: segEnd });
+      }
 
       if (Array.isArray(seg.timelinePath) && seg.timelinePath.length > 0) {
         const pathArr = seg.timelinePath as Array<Record<string, unknown>>;
@@ -316,6 +336,7 @@ export function parseGpsFile(filename: string, text: string): ParsedTrackResult 
         }
       }
     }
+    applyPlaneWindows(points, planeWindows);
     return finalizeParsedPoints(points, 'Google Timeline (on-device)');
   }
 
@@ -328,6 +349,9 @@ export function parseGpsFile(filename: string, text: string): ParsedTrackResult 
         const segStart = parseTimestampMs(duration?.startTimestamp ?? duration?.startTimestampMs, Date.now());
         const segEnd = parseTimestampMs(duration?.endTimestamp ?? duration?.endTimestampMs, segStart);
         const mode = mapGoogleActivityToMode(activitySeg.activityType);
+        if (mode === 'plane' && segEnd >= segStart) {
+          planeWindows.push({ startMs: segStart, endMs: segEnd });
+        }
 
         const startLoc = parseE7Location(activitySeg.startLocation as Record<string, unknown> | undefined);
         if (startLoc) points.push({ lat: startLoc.lat, lng: startLoc.lng, timeMs: segStart, mode });
@@ -383,6 +407,7 @@ export function parseGpsFile(filename: string, text: string): ParsedTrackResult 
         }
       }
     }
+    applyPlaneWindows(points, planeWindows);
     return finalizeParsedPoints(points, 'Google Takeout (Semantic)');
   }
 
@@ -503,6 +528,29 @@ function simplifyPathRdp(points: RawTrackPoint[], epsilonKm: number): RawTrackPo
 
 function dominantMode(slice: RawTrackPoint[], fallback: TransportMode): TransportMode {
   if (slice.length === 0) return fallback;
+  const distByMode = new Map<TransportMode, number>();
+  let totalDist = 0;
+
+  for (let i = 1; i < slice.length; i++) {
+    const segDist = haversineKm(slice[i - 1], slice[i]);
+    if (segDist <= 0) continue;
+    const mode = slice[i].mode;
+    distByMode.set(mode, (distByMode.get(mode) || 0) + segDist);
+    totalDist += segDist;
+  }
+
+  if (totalDist >= 0.1) {
+    let best: TransportMode = fallback;
+    let bestDist = -1;
+    distByMode.forEach((d, mode) => {
+      if (d > bestDist) {
+        bestDist = d;
+        best = mode;
+      }
+    });
+    return best;
+  }
+
   const counts = new Map<TransportMode, number>();
   for (const pt of slice) {
     counts.set(pt.mode, (counts.get(pt.mode) || 0) + 1);
@@ -527,8 +575,34 @@ function inferLegMode(
   const hours = Math.max(0.05, (curr.timeMs - prev.timeMs) / 3_600_000);
   const avgSpeedKmh = dist / hours;
   const dom = dominantMode(rawSlice, curr.mode);
-  if (dom === 'plane' || curr.mode === 'plane') return 'plane';
-  if (dist > 260 && (rawSlice.length <= 3 || avgSpeedKmh > 220)) return 'plane';
+
+  // Scan consecutive steps from prev through rawSlice to curr so long flights aren't outvoted by airport drives
+  const seq = rawSlice.length > 0 ? [prev, ...rawSlice, curr] : [prev, curr];
+  let planeKm = 0;
+  let maxSingleJumpKm = 0;
+  let maxJumpSpeedKmh = 0;
+
+  for (let i = 1; i < seq.length; i++) {
+    const a = seq[i - 1];
+    const b = seq[i];
+    const segDist = haversineKm(a, b);
+    if (segDist <= 0.01) continue;
+    if (b.mode === 'plane' || (a.mode === 'plane' && segDist >= 80)) {
+      planeKm += segDist;
+    }
+    if (segDist > maxSingleJumpKm) {
+      maxSingleJumpKm = segDist;
+      const segHours = Math.max(0.02, (b.timeMs - a.timeMs) / 3_600_000);
+      maxJumpSpeedKmh = segDist / segHours;
+    }
+  }
+
+  if (curr.mode === 'plane' && dist >= 80) return 'plane';
+  if (planeKm >= 120 || (dist >= 150 && planeKm / Math.max(1, dist) >= 0.35)) return 'plane';
+  if (maxSingleJumpKm >= 280 && (maxJumpSpeedKmh >= 180 || maxSingleJumpKm >= 450)) return 'plane';
+  if (dist >= 260 && (rawSlice.length <= 4 || avgSpeedKmh >= (dom === 'train' ? 320 : 195))) {
+    return 'plane';
+  }
   return dom;
 }
 
@@ -785,16 +859,16 @@ export function prepareAnimatedRoute(
       capped = Array.from(keep).sort((a, b) => a - b).map((idx) => rdpPoints[idx]);
     }
 
-    // Inject pass-through big cities across any long simplified overland gap (> 140 km)
+    // Preserve inferred flight modes and inject pass-through big cities across simplified overland gaps
     sampled = [capped[0]];
     for (let i = 1; i < capped.length; i++) {
       const prev = capped[i - 1];
       const curr = capped[i];
       const dist = haversineKm(prev, curr);
-      if (dist > 140) {
+      if (dist > 60) {
         const rawSlice = filtered.filter((p) => p.timeMs >= prev.timeMs && p.timeMs <= curr.timeMs);
         const legMode = inferLegMode(prev, curr, rawSlice);
-        if (legMode !== 'plane') {
+        if (legMode !== 'plane' && dist > 140) {
           const passCities = findBigCitiesAlongLeg(prev, curr, rawSlice, 2);
           for (const city of passCities) {
             sampled.push({
@@ -807,8 +881,10 @@ export function prepareAnimatedRoute(
             });
           }
         }
+        sampled.push({ ...curr, mode: legMode });
+      } else {
+        sampled.push(curr);
       }
-      sampled.push(curr);
     }
   } else {
     // 'full': preserve detailed GPS breadcrumbs while still resolving exact visit city names
@@ -846,8 +922,10 @@ export function prepareAnimatedRoute(
     const prev = sampled[i - 1];
     const curr = sampled[i];
     const dist = haversineKm(prev, curr);
-    const legMode: TransportMode =
-      curr.mode === 'plane' || (detailLevel === 'full' && dist > 260) ? 'plane' : curr.mode;
+    const hours = Math.max(0.02, (curr.timeMs - prev.timeMs) / 3_600_000);
+    const speedKmh = dist / hours;
+    const isAirSpeed = dist >= 220 && speedKmh >= (curr.mode === 'train' ? 320 : 210);
+    const legMode: TransportMode = curr.mode === 'plane' || isAirSpeed ? 'plane' : curr.mode;
     if (legMode === 'plane' || dist > 160) {
       const steps = Math.min(28, Math.max(10, Math.round(dist / 60)));
       expanded.push(...interpolateArcPoints(prev, curr, legMode, steps));
