@@ -1618,7 +1618,7 @@ export default function RouteStudioApp() {
                 {exportState.stage === 'tiles'
                   ? 'Loading map tiles…'
                   : exportState.stage === 'recording'
-                    ? 'Recording video…'
+                    ? 'Rendering video…'
                     : 'Saving file…'}
               </p>
               <button
